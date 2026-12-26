@@ -49,6 +49,7 @@ These variables configure or trace a running sandbox.
 | `GVX_GPU_DRIVER_VERSION` | Supported nvproxy driver version to use when the host NVIDIA driver is unsupported; `--gpu-driver-version` overrides it. Needs `--gpus`. | Empty: the host driver must be supported | `ext/extensions/nvproxy/driver.go`, `ext/extensions/nvproxy/plugin.go` |
 | `GVX_GPU_ALLOW_LANDLOCK_V4` | `1` or `true` accepts `--gpus` under a host lockdown with Landlock ABI v4, which lacks `IOCTL_DEV`, and warns on each run that nvproxy's ioctls can also reach device nodes inside mounted host directories. Needs `--gpus`. | Empty: Landlock ABI v5 or later is required | `ext/extensions/nvproxy/driver.go`, `ext/extensions/nvproxy/plugin.go` |
 | `GVX_GPU_RENDERER` | Path to `gvx-gpu-renderer`; restricts lookup to this path when set. | `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer` | `ext/extensions/gpu/client/options.go`, `ext/extensions/gpu/client/locate.go`, `ext/e2e/gate_gpu_test.go`, `ext/e2e/gate_gpu_webglcts_test.go`, `ext/extensions/gpu/client/gpurendertest/gpurendertest.go`, `ext/extensions/gpu/plugin_darwin_test.go`, `cmd/gvx-viewer/gate/android.sh` |
+| `GVX_GPU_RENDER_NODE` | Linux only (not Android): the host DRM render node that the `gvx-gpu-renderer` worker opens and renders to through EGL/GBM and virglrenderer. The worker opens one node and requires a real render node (DRM major 226, render minor 128+); it never falls back to a card node or software rendering. The Go client passes the operator value through the worker's otherwise scrubbed environment and supplies the default when the parent leaves it unset. `GVX_GPU_RENDERER` selects the worker binary; this variable selects its GPU node. The Sentry never opens the node and receives no host device grant. | `/dev/dri/renderD128` | `ext/extensions/gpu/client/options.go`, `ext/extensions/gpu/client/driverenv_linux.go` |
 
 ---
 
@@ -87,7 +88,7 @@ These gates run in `ext/e2e/` and pull images of roughly 1 GB. Consult [`compone
 
 | Variable | Effect | Default | Source |
 | :--- | :--- | :--- | :--- |
-| `GVX_E2E_GPU` | `1` turns on the GPU gates on `darwin/arm64`. `GVX_GPU_RENDERER` is then required. | Skip | `ext/e2e/gate_gpu_test.go` |
+| `GVX_E2E_GPU` | `1` enables the GPU gates on `darwin/arm64` and the OpenGL gate on `linux/amd64` and `linux/arm64`. Set `GVX_GPU_RENDERER` to the worker binary. | Skip | `ext/e2e/gate_gpu_test.go` |
 | `GVX_E2E_GPU_MODES` | Comma-separated GPU modes that the gates run: `venus`, `virgl`. | Both | `ext/e2e/gate_gpu_test.go` |
 | `GVX_E2E_ARTIFACT_DIR` | Base directory for gate records (overwrites prior records for the same gate). | Test temporary directory | `ext/e2e/gate_gpu_test.go` |
 | `GVX_E2E_GPU_CHROMIUM_FLAGS` | Overrides Chromium flags for the `venus` pass. | `--use-angle=vulkan --ignore-gpu-blocklist --disable-vulkan-surface` | `ext/e2e/gate_gpu_chromium_test.go`, `ext/e2e/gate_gpu_webglcts_test.go` |

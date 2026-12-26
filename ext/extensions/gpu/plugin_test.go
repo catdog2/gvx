@@ -270,6 +270,55 @@ func TestValidateWindowsRefusalsGiveTheDocumentedErrors(t *testing.T) {
 	}
 }
 
+// linuxEnv returns the validation environment of a Linux host with the
+// platform platform.
+func linuxEnv(arch string, platform gvx.PlatformType) gvx.ValidationEnv {
+	return gvx.ValidationEnv{GOOS: "linux", GOARCH: arch, Platform: platform}
+}
+
+func TestValidateLinuxAcceptsKVMAndSystrapWithVirgl(t *testing.T) {
+	ext := NewExtension(Options{Mode: ModeVirgl})
+	for _, arch := range []string{"amd64", "arm64"} {
+		for _, platform := range []gvx.PlatformType{gvx.PlatformKVM, gvx.PlatformSystrap, gvx.PlatformAuto, ""} {
+			if err := ext.Validate(linuxEnv(arch, platform)); err != nil {
+				t.Errorf("Validate(linux/%s, platform %q, virgl) err = %v, want nil", arch, platform, err)
+			}
+		}
+	}
+}
+
+func TestValidateLinuxRefusalsGiveTheDocumentedErrors(t *testing.T) {
+	virgl := NewExtension(Options{Mode: ModeVirgl})
+	venus := NewExtension(Options{Mode: ModeVenus})
+	off := NewExtension(Options{Mode: ModeOff})
+	checkpoint := linuxEnv("amd64", gvx.PlatformKVM)
+	checkpoint.HasCheckpoint = true
+	restore := linuxEnv("amd64", gvx.PlatformSystrap)
+	restore.IsRestore = true
+
+	for _, tc := range []struct {
+		name string
+		ext  *Extension
+		env  gvx.ValidationEnv
+		want error
+	}{
+		{"venus with kvm", venus, linuxEnv("amd64", gvx.PlatformKVM), gvx.ErrPlatformUnavailable},
+		{"venus with systrap", venus, linuxEnv("arm64", gvx.PlatformSystrap), gvx.ErrPlatformUnavailable},
+		{"venus with auto", venus, linuxEnv("amd64", gvx.PlatformAuto), gvx.ErrPlatformUnavailable},
+		{"virgl with hvf backend", virgl, linuxEnv("amd64", gvx.PlatformHVF), gvx.ErrPlatformUnavailable},
+		{"virgl with whpx backend", virgl, linuxEnv("arm64", gvx.PlatformWHPX), gvx.ErrPlatformUnavailable},
+		{"virgl on linux/386", virgl, linuxEnv("386", gvx.PlatformKVM), gvx.ErrPlatformUnavailable},
+		{"virgl on linux/riscv64", virgl, linuxEnv("riscv64", gvx.PlatformSystrap), gvx.ErrPlatformUnavailable},
+		{"virgl with a checkpoint", virgl, checkpoint, gvx.ErrCheckpointExtensionUnsupported},
+		{"virgl with a restore", virgl, restore, gvx.ErrCheckpointExtensionUnsupported},
+		{"mode off", off, linuxEnv("amd64", gvx.PlatformKVM), gvx.ErrInvalidConfig},
+	} {
+		if err := tc.ext.Validate(tc.env); !errors.Is(err, tc.want) {
+			t.Errorf("%s: Validate err = %v, want %v", tc.name, err, tc.want)
+		}
+	}
+}
+
 func TestValidateDarwinKeepsItsRulesWithWindowsSupport(t *testing.T) {
 	darwin := func(arch string, platform gvx.PlatformType) gvx.ValidationEnv {
 		return gvx.ValidationEnv{GOOS: "darwin", GOARCH: arch, Platform: platform}
@@ -285,8 +334,6 @@ func TestValidateDarwinKeepsItsRulesWithWindowsSupport(t *testing.T) {
 		for name, env := range map[string]gvx.ValidationEnv{
 			"darwin/amd64":     darwin("amd64", gvx.PlatformHVF),
 			"darwin with whpx": darwin("arm64", gvx.PlatformWHPX),
-			"linux/amd64":      {GOOS: "linux", GOARCH: "amd64"},
-			"linux/arm64":      {GOOS: "linux", GOARCH: "arm64", Platform: gvx.PlatformHVF},
 		} {
 			if err := ext.Validate(env); !errors.Is(err, gvx.ErrPlatformUnavailable) {
 				t.Errorf("Validate(%s, %s) err = %v, want ErrPlatformUnavailable", name, mode, err)
@@ -312,9 +359,11 @@ func TestOpenPreLockdownPlatformRulesByMode(t *testing.T) {
 		// A platform that the rules accept reaches the lookup of the renderer.
 		{"virgl on whpx", virgl, "whpx", ErrRendererUnavailable},
 		{"virgl on hvf", virgl, "hvf", ErrRendererUnavailable},
+		{"virgl on kvm", virgl, "kvm", ErrRendererUnavailable},
+		{"virgl on systrap", virgl, "systrap", ErrRendererUnavailable},
 		{"venus on hvf", venus, "hvf", ErrRendererUnavailable},
 		{"venus on whpx", venus, "whpx", gvx.ErrPlatformUnavailable},
-		{"virgl on systrap", virgl, "systrap", gvx.ErrPlatformUnavailable},
+		{"venus on kvm", venus, "kvm", gvx.ErrPlatformUnavailable},
 		{"venus on systrap", venus, "systrap", gvx.ErrPlatformUnavailable},
 		{"virgl with no platform", virgl, "", gvx.ErrPlatformUnavailable},
 	} {

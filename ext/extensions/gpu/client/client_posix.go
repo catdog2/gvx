@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
+//go:build (darwin || linux) && !android
 
 package gpurender
 
@@ -217,6 +217,22 @@ func (c *Client) waitProcess() {
 	c.proc.wait()
 	close(c.proc.exited)
 	c.lose(exitCause(c.proc.state), false)
+}
+
+// RecvMsgFD returns the socket descriptor on which the client receives
+// renderer frames and ancillary descriptors, or -1 when the client has no
+// connected socket. The Linux host lockdown pins SYS_RECVMSG to this exact
+// descriptor through ExtensionLockdown.RecvMsgFDs; other platforms do not use
+// it. The descriptor is owned by the Client and stays open until Close.
+func (c *Client) RecvMsgFD() int {
+	if c == nil || c.raw == nil {
+		return -1
+	}
+	fd := -1
+	if err := c.raw.Control(func(f uintptr) { fd = int(f) }); err != nil {
+		return -1
+	}
+	return fd
 }
 
 // CreateBlob creates and attaches a blob, then waits for the reply. On

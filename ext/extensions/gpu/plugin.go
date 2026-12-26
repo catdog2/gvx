@@ -184,8 +184,10 @@ func (e *Extension) Validate(env gvx.ValidationEnv) error {
 		return e.validateDarwin(mode, env)
 	case env.GOOS == "windows" && (env.GOARCH == "amd64" || env.GOARCH == "arm64"):
 		return validateWindows(mode, env.Platform)
+	case env.GOOS == "linux" && (env.GOARCH == "amd64" || env.GOARCH == "arm64"):
+		return validateLinux(mode, env.Platform)
 	}
-	return fmt.Errorf("%w: GPU mode %s requires darwin/arm64, windows/amd64, or windows/arm64, got %s/%s", gvx.ErrPlatformUnavailable, mode, env.GOOS, env.GOARCH)
+	return fmt.Errorf("%w: GPU mode %s requires darwin/arm64, windows/amd64, windows/arm64, linux/amd64, or linux/arm64, got %s/%s", gvx.ErrPlatformUnavailable, mode, env.GOOS, env.GOARCH)
 }
 
 // validateDarwin applies the rules of a darwin/arm64 host. Both modes need the
@@ -228,16 +230,45 @@ func requireWindowsMode(mode Mode) error {
 	return nil
 }
 
+// validateLinux applies the rules of a linux/amd64 or linux/arm64 host. Only
+// the virgl mode runs there, on the kvm or systrap backend. The auto platform
+// is valid because it resolves to systrap on Linux; OpenPreLockdown rechecks the
+// resolved backend.
+func validateLinux(mode Mode, platform gvx.PlatformType) error {
+	if err := requireLinuxMode(mode); err != nil {
+		return err
+	}
+	switch platform {
+	case "", gvx.PlatformAuto, gvx.PlatformKVM, gvx.PlatformSystrap:
+		return nil
+	default:
+		return fmt.Errorf("%w: GPU mode %s requires the kvm or systrap backend on Linux, got %q", gvx.ErrPlatformUnavailable, mode, platform)
+	}
+}
+
+// requireLinuxMode refuses each mode that a Linux host cannot run yet. The
+// first Linux worker is the virglrenderer system executable, so venus is not
+// available.
+func requireLinuxMode(mode Mode) error {
+	if mode != ModeVirgl {
+		return fmt.Errorf("%w: GPU mode %s is not available on linux, use %s", gvx.ErrPlatformUnavailable, mode, ModeVirgl)
+	}
+	return nil
+}
+
 // requireBackend refuses each backend that cannot run mode. The name is the
-// resolved backend of the sandbox: hvf on darwin, whpx on Windows.
+// resolved backend of the sandbox: hvf on darwin, whpx on Windows, and kvm or
+// systrap on Linux.
 func requireBackend(mode Mode, name string) error {
 	switch name {
 	case string(gvx.PlatformHVF):
 		return nil
 	case string(gvx.PlatformWHPX):
 		return requireWindowsMode(mode)
+	case string(gvx.PlatformKVM), string(gvx.PlatformSystrap):
+		return requireLinuxMode(mode)
 	}
-	return fmt.Errorf("%w: GPU mode %s requires the hvf or whpx backend, got %q", gvx.ErrPlatformUnavailable, mode, name)
+	return fmt.Errorf("%w: GPU mode %s requires the hvf, whpx, kvm, or systrap backend, got %q", gvx.ErrPlatformUnavailable, mode, name)
 }
 
 // OpenPreLockdown implements gvx.Extension.OpenPreLockdown. It locates and
@@ -304,8 +335,8 @@ func (*boundGPU) NeedsHelperSpawn() bool {
 	return true
 }
 
-func (*boundGPU) LockdownRequirements() gvx.ExtensionLockdown {
-	return gvx.ExtensionLockdown{}
+func (b *boundGPU) LockdownRequirements() gvx.ExtensionLockdown {
+	return gpuLockdownRequirements(b.client)
 }
 
 func (*boundGPU) CheckpointPolicy() gvx.CheckpointPolicy {

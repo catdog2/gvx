@@ -29,6 +29,16 @@ import (
 // executable.
 const EnvRenderer = "GVX_GPU_RENDERER"
 
+// EnvRenderNode names the host DRM render node that the Linux renderer worker
+// opens. The worker applies its own default when this variable is unset; the
+// client passes the operator value through, or DefaultRenderNode, so a
+// launched worker always has an explicit node.
+const EnvRenderNode = "GVX_GPU_RENDER_NODE"
+
+// DefaultRenderNode is the host render node used when GVX_GPU_RENDER_NODE is
+// unset. It is the node of the first GPU render device on a Linux host.
+const DefaultRenderNode = "/dev/dri/renderD128"
+
 // Default timeout limits for renderer startup, requests, submissions, and
 // shutdown.
 const (
@@ -180,9 +190,10 @@ func (e *ExitError) Error() string {
 // deadline. Client wraps it together with gpuproto.ErrRendererLost.
 var ErrRendererHung = errors.New("gpurender: renderer did not answer in time")
 
-// ErrUnsupported signals that the host OS is neither darwin nor Windows.
-// Start returns it on every other OS, and it wraps errors.ErrUnsupported.
-var ErrUnsupported = fmt.Errorf("gpurender: the GPU renderer runs only on darwin and Windows: %w", errors.ErrUnsupported)
+// ErrUnsupported signals that the host OS has no renderer transport. Start
+// returns it on Android and on every OS other than darwin, Linux amd64/arm64,
+// and Windows. It wraps errors.ErrUnsupported.
+var ErrUnsupported = fmt.Errorf("gpurender: the GPU renderer runs on darwin, Linux amd64/arm64, and Windows: %w", errors.ErrUnsupported)
 
 // ErrNotFound reports that no renderer executable exists at a searched path.
 var ErrNotFound = errors.New("gpurender: renderer executable not found")

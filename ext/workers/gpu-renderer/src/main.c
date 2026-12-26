@@ -24,7 +24,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
+#endif
 
 #include "virglrenderer.h"
 
@@ -85,6 +87,7 @@ static int print_usage(void)
 	return GVX_GPU_EXIT_USAGE;
 }
 
+#if defined(__APPLE__)
 static bool parse_macos_version(const char *s, long *major_out, long *minor_out, long *patch_out)
 {
 	if (s == NULL || s[0] < '0' || s[0] > '9') {
@@ -166,6 +169,7 @@ static int check_macos_version(void)
 	}
 	return 0;
 }
+#endif /* __APPLE__ */
 
 static bool parse_u64_decimal(const char *s, uint64_t *out)
 {
@@ -199,7 +203,12 @@ int main(int argc, char **argv)
 	bool seen_mode = false;
 	bool seen_memory_limit = false;
 	bool seen_test_watchdog = false;
-	uint32_t mode = GVX_GPU_MODE_VENUS;
+	uint32_t mode =
+#if defined(__linux__)
+	    GVX_GPU_MODE_VIRGL;
+#else
+	    GVX_GPU_MODE_VENUS;
+#endif
 	uint64_t memory_limit = 0;
 	uint64_t test_watchdog_bytes = 0;
 
@@ -255,6 +264,15 @@ int main(int argc, char **argv)
 		return print_usage();
 	}
 
+#if defined(__linux__)
+	/* The Linux worker is VirGL-only: no Venus/Vulkan driver is bundled. */
+	if (mode == GVX_GPU_MODE_VENUS) {
+		fprintf(stderr,
+		        "gvx-gpu-renderer: this Linux build supports only --mode=virgl (Venus is not included)\n");
+		return GVX_GPU_EXIT_USAGE;
+	}
+#endif
+
 	if (!selftest) {
 		struct stat st;
 		if (fstat(GVX_GPU_SOCKET_FD, &st) != 0 || !S_ISSOCK(st.st_mode)) {
@@ -283,17 +301,21 @@ int main(int argc, char **argv)
 
 	virgl_set_log_callback(renderer_virgl_log, NULL, NULL);
 
+#if defined(__APPLE__)
 	if (mode == GVX_GPU_MODE_VENUS && check_macos_version() != 0) {
 		return GVX_GPU_EXIT_INIT;
 	}
+#endif
 
 	struct bundle b;
 	if (bundle_locate(&b) != 0) {
 		return GVX_GPU_EXIT_INIT;
 	}
+#if defined(__APPLE__)
 	if (mode == GVX_GPU_MODE_VENUS && bundle_load_vulkan(&b) != 0) {
 		return GVX_GPU_EXIT_INIT;
 	}
+#endif
 
 	char err[256];
 	if (mode == GVX_GPU_MODE_VIRGL) {
@@ -343,6 +365,7 @@ int main(int argc, char **argv)
 		return GVX_GPU_EXIT_CONFINE;
 	}
 
+#if defined(__APPLE__)
 	if (mode == GVX_GPU_MODE_VENUS) {
 		err[0] = '\0';
 		if (vk_probe_device(&b, err, sizeof(err)) != 0) {
@@ -350,6 +373,7 @@ int main(int argc, char **argv)
 			return GVX_GPU_EXIT_INIT;
 		}
 	}
+#endif
 
 	return server_run(GVX_GPU_SOCKET_FD, mode, stall_fences, allow_test_args);
 }

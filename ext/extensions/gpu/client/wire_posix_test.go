@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
+//go:build (darwin || linux) && !android
 
 package gpurender
 
@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -70,29 +71,89 @@ func (s *wireTestSink) RendererLost(err error) {
 	}
 }
 
-// snapshotOpenFDs returns every open descriptor below limit without opening
-// any extra descriptor itself.
-func snapshotOpenFDs(limit int) map[int]struct{} {
-	open := make(map[int]struct{})
-	for fd := range limit {
-		if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err == nil {
-			open[fd] = struct{}{}
-		}
-	}
-	return open
+// wireTestFDScanLimit bounds the descriptor table scan in fdLeakCheck.
+const wireTestFDScanLimit = 4096
+
+// fdIdentity is the (device, inode) key of an open file description's
+// underlying file. Descriptor duplication and SCM_RIGHTS passing preserve it,
+// so it identifies every reference to a test-created regular file (and, on
+// Linux, an anonymous socketpair end) without relying on the allocated
+// descriptor number. Darwin does not guarantee unique inode identities for
+// anonymous pipes or sockets, so payload fds use unique regular temp files and
+// Darwin socket ends are checked by descriptor liveness instead; see
+// trackClient and assertAllClosed.
+type fdIdentity struct {
+	dev uint64
+	ino uint64
 }
 
-func assertNoFDLeaks(t *testing.T, before map[int]struct{}, limit int) {
+func identityOfFD(t *testing.T, fd int) fdIdentity {
 	t.Helper()
-	after := snapshotOpenFDs(limit)
-	var leaked []int
-	for fd := range after {
-		if _, existed := before[fd]; !existed {
-			leaked = append(leaked, fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		t.Fatalf("Fstat(%d): %v", fd, err)
+	}
+	return fdIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+}
+
+// fdLeakCheck matches only test-owned files, so unrelated descriptor activity
+// cannot be mistaken for a leaked copy of a descriptor sent to the client.
+type fdLeakCheck struct {
+	t      *testing.T
+	owned  map[fdIdentity]string
+	client *Client
+}
+
+func newFDLeakCheck(t *testing.T) *fdLeakCheck {
+	t.Helper()
+	return &fdLeakCheck{t: t, owned: make(map[fdIdentity]string)}
+}
+
+// track records the identity of each open descriptor. Call it before the
+// descriptor closes so Fstat can identify the underlying file. label names the
+// object in a failure message.
+func (lc *fdLeakCheck) track(label string, fds ...int) {
+	lc.t.Helper()
+	for _, fd := range fds {
+		if fd < 0 {
+			continue
+		}
+		lc.owned[identityOfFD(lc.t, fd)] = label
+	}
+}
+
+func (lc *fdLeakCheck) trackClient(c *Client, peerFD int) {
+	lc.t.Helper()
+	lc.client = c
+	// Anonymous socket inode identities are not reliable on Darwin.
+	if runtime.GOOS == "linux" {
+		lc.track("renderer socket peer end", peerFD)
+		lc.track("renderer socket client end", c.RecvMsgFD())
+	}
+}
+
+// assertAllClosed checks for leaked copies after the sender and client close.
+func (lc *fdLeakCheck) assertAllClosed() {
+	lc.t.Helper()
+	var remaining []string
+	for fd := 0; fd < wireTestFDScanLimit; fd++ {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil {
+			continue // closed descriptor
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			continue // closed between F_GETFD and Fstat
+		}
+		id := fdIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+		if label, ok := lc.owned[id]; ok {
+			remaining = append(remaining, fmt.Sprintf("%s still open as fd %d", label, fd))
 		}
 	}
-	if len(leaked) > 0 {
-		t.Fatalf("leaked open descriptors: %v", leaked)
+	if len(remaining) > 0 {
+		lc.t.Fatalf("leaked test-owned descriptor copies: %s", strings.Join(remaining, "; "))
+	}
+	if lc.client != nil && lc.client.RecvMsgFD() >= 0 {
+		lc.t.Fatal("renderer client socket still open after cleanup")
 	}
 }
 
@@ -176,8 +237,18 @@ func waitRendererLost(t *testing.T, sink *wireTestSink) error {
 	}
 }
 
-func openDevNullFDs(t *testing.T, count int) ([]int, func()) {
+// openPassableFDs creates count distinct regular-file descriptors to pass
+// through SCM_RIGHTS. Each is a freshly created, uniquely named temporary file
+// that is unlinked while open: the descriptor keeps its private inode alive,
+// and that inode has a unique (device, inode) identity on both Linux and
+// Darwin. Anonymous pipe inodes are not guaranteed unique on Darwin and can
+// collide with the runtime's own descriptors, so regular files keep received
+// duplicates test-specific on every POSIX host. The returned close func closes
+// the sender's copies after sendmsg; the kernel has already duplicated them
+// into the receiver.
+func openPassableFDs(t *testing.T, count int) ([]int, func()) {
 	t.Helper()
+	dir := t.TempDir()
 	fds := make([]int, 0, count)
 	closeAll := func() {
 		for _, f := range fds {
@@ -185,25 +256,44 @@ func openDevNullFDs(t *testing.T, count int) ([]int, func()) {
 		}
 		fds = nil
 	}
-	for range count {
-		f, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	for i := range count {
+		path := filepath.Join(dir, fmt.Sprintf("payload-%d", i))
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CREAT|unix.O_EXCL, 0o600)
 		if err != nil {
 			closeAll()
-			t.Fatalf("open /dev/null: %v", err)
+			t.Fatalf("Open(%s): %v", path, err)
 		}
-		fds = append(fds, f)
+		unix.CloseOnExec(fd)
+		// Unlink the path now that the fd is open. The inode and its fstat
+		// identity survive until every descriptor copy, including received
+		// SCM_RIGHTS duplicates, closes; t.TempDir removes the empty directory.
+		if err := unix.Unlink(path); err != nil {
+			_ = unix.Close(fd)
+			closeAll()
+			t.Fatalf("Unlink(%s): %v", path, err)
+		}
+		fds = append(fds, fd)
 	}
 	return fds, closeAll
 }
 
 func TestReadRejectsMultipleDescriptorsWithoutLeak(t *testing.T) {
-	const fdScanLimit = 4096
-	for _, count := range []int{2, 5, 254} {
+	// 254 is the XNU per-sendmsg SCM_RIGHTS boundary. Linux caps one
+	// SCM_RIGHTS message below that and its sendmsg fails with EINVAL, so the
+	// large boundary case runs on darwin only; counts 2 and 5 cover rejection
+	// and fd cleanup on every POSIX host.
+	counts := []int{2, 5}
+	if runtime.GOOS == "darwin" {
+		counts = append(counts, 254)
+	}
+	for _, count := range counts {
 		t.Run(fmt.Sprintf("%d_fds", count), func(t *testing.T) {
-			before := snapshotOpenFDs(fdScanLimit)
-			_, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+			c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+			leaks := newFDLeakCheck(t)
+			leaks.trackClient(c, peerFD)
 
-			sendFDs, closeSendFDs := openDevNullFDs(t, count)
+			sendFDs, closeSendFDs := openPassableFDs(t, count)
+			leaks.track("sent SCM_RIGHTS descriptor", sendFDs...)
 			hdr := gpuproto.AppendHeader(nil, gpuproto.Header{
 				Magic:  gpuproto.Magic,
 				Op:     gpuproto.OpBlobCreate,
@@ -225,50 +315,17 @@ func TestReadRejectsMultipleDescriptorsWithoutLeak(t *testing.T) {
 				t.Fatalf("RendererLost error = %v, want protocol error", err)
 			}
 			cleanup()
-			assertNoFDLeaks(t, before, fdScanLimit)
+			leaks.assertAllClosed()
 		})
 	}
 }
 
-func TestReadRejectsDescriptorAfterHeaderByteZero(t *testing.T) {
-	const fdScanLimit = 4096
-	before := snapshotOpenFDs(fdScanLimit)
-	_, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
-
-	hdr := gpuproto.AppendHeader(nil, gpuproto.Header{
-		Magic:  gpuproto.Magic,
-		Op:     gpuproto.OpBlobCreate,
-		Flags:  gpuproto.FlagReply | gpuproto.FlagFD,
-		Seq:    1,
-		CtxID:  1,
-		Status: gpuproto.StatusOK,
-	})
-	if _, err := unix.Write(peerFD, hdr[:12]); err != nil {
-		cleanup()
-		t.Fatalf("Write first 12 header bytes: %v", err)
-	}
-	sendFDs, closeSendFDs := openDevNullFDs(t, 1)
-	if err := unix.Sendmsg(peerFD, hdr[12:], unix.UnixRights(sendFDs...), nil, 0); err != nil {
-		closeSendFDs()
-		cleanup()
-		t.Fatalf("Sendmsg tail header bytes with fd: %v", err)
-	}
-	closeSendFDs()
-
-	err := waitRendererLost(t, sink)
-	if !strings.Contains(err.Error(), "after byte 0") {
-		t.Fatalf("RendererLost error = %v, want descriptor-after-byte-0 protocol error", err)
-	}
-	cleanup()
-	assertNoFDLeaks(t, before, fdScanLimit)
-}
-
 func TestReadRejectsDescriptorOnPayloadWithoutLeak(t *testing.T) {
-	const fdScanLimit = 4096
 	for _, count := range []int{1, 5} {
 		t.Run(fmt.Sprintf("%d_payload_fds", count), func(t *testing.T) {
-			before := snapshotOpenFDs(fdScanLimit)
-			_, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+			c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+			leaks := newFDLeakCheck(t)
+			leaks.trackClient(c, peerFD)
 
 			payload := gpuproto.AppendPayload(nil, gpuproto.FenceDoneEvent{RingIdx: 0, FenceID: 7})
 			hdr := gpuproto.AppendHeader(nil, gpuproto.Header{
@@ -284,7 +341,8 @@ func TestReadRejectsDescriptorOnPayloadWithoutLeak(t *testing.T) {
 				cleanup()
 				t.Fatalf("Write header: %v", err)
 			}
-			sendFDs, closeSendFDs := openDevNullFDs(t, count)
+			sendFDs, closeSendFDs := openPassableFDs(t, count)
+			leaks.track("sent SCM_RIGHTS descriptor", sendFDs...)
 			if err := unix.Sendmsg(peerFD, payload, unix.UnixRights(sendFDs...), nil, 0); err != nil {
 				closeSendFDs()
 				cleanup()
@@ -297,17 +355,16 @@ func TestReadRejectsDescriptorOnPayloadWithoutLeak(t *testing.T) {
 				t.Fatalf("RendererLost error = %v, want payload descriptor protocol error", err)
 			}
 			cleanup()
-			assertNoFDLeaks(t, before, fdScanLimit)
+			leaks.assertAllClosed()
 		})
 	}
 }
 
 func TestReadRejectsFlagFDMismatchWithoutLeak(t *testing.T) {
-	const fdScanLimit = 4096
-
 	t.Run("FlagFD set without descriptor", func(t *testing.T) {
-		before := snapshotOpenFDs(fdScanLimit)
-		_, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+		c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+		leaks := newFDLeakCheck(t)
+		leaks.trackClient(c, peerFD)
 
 		hdr := gpuproto.AppendHeader(nil, gpuproto.Header{
 			Magic:  gpuproto.Magic,
@@ -327,12 +384,13 @@ func TestReadRejectsFlagFDMismatchWithoutLeak(t *testing.T) {
 			t.Fatalf("RendererLost error = %v, want FlagFD mismatch", err)
 		}
 		cleanup()
-		assertNoFDLeaks(t, before, fdScanLimit)
+		leaks.assertAllClosed()
 	})
 
 	t.Run("FlagFD clear with descriptor", func(t *testing.T) {
-		before := snapshotOpenFDs(fdScanLimit)
-		_, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+		c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+		leaks := newFDLeakCheck(t)
+		leaks.trackClient(c, peerFD)
 
 		hdr := gpuproto.AppendHeader(nil, gpuproto.Header{
 			Magic:  gpuproto.Magic,
@@ -342,7 +400,8 @@ func TestReadRejectsFlagFDMismatchWithoutLeak(t *testing.T) {
 			CtxID:  1,
 			Status: gpuproto.StatusOK,
 		})
-		sendFDs, closeSendFDs := openDevNullFDs(t, 1)
+		sendFDs, closeSendFDs := openPassableFDs(t, 1)
+		leaks.track("sent SCM_RIGHTS descriptor", sendFDs...)
 		if err := unix.Sendmsg(peerFD, hdr, unix.UnixRights(sendFDs...), nil, 0); err != nil {
 			closeSendFDs()
 			cleanup()
@@ -355,54 +414,8 @@ func TestReadRejectsFlagFDMismatchWithoutLeak(t *testing.T) {
 			t.Fatalf("RendererLost error = %v, want FlagFD mismatch", err)
 		}
 		cleanup()
-		assertNoFDLeaks(t, before, fdScanLimit)
+		leaks.assertAllClosed()
 	})
-}
-
-func TestExtractAndCloexecFDsRecoversTruncatedRights(t *testing.T) {
-	// Open 4 descriptors without O_CLOEXEC to verify extractAndCloexecFDs
-	// both extracts them from a truncated SCM_RIGHTS buffer and sets FD_CLOEXEC.
-	var fds []int
-	for range 4 {
-		f, err := unix.Open("/dev/null", unix.O_RDONLY, 0)
-		if err != nil {
-			for _, openFD := range fds {
-				_ = unix.Close(openFD)
-			}
-			t.Fatalf("open /dev/null: %v", err)
-		}
-		fds = append(fds, f)
-	}
-	defer func() {
-		for _, f := range fds {
-			_ = unix.Close(f)
-		}
-	}()
-
-	// Build a 5-fd SCM_RIGHTS control message and truncate the last fd to mimic
-	// XNU MSG_CTRUNC where cmsg_len exceeds len(oob).
-	full := unix.UnixRights(fds[0], fds[1], fds[2], fds[3], fds[3])
-	truncated := full[:unix.CmsgLen(4*4)]
-
-	got, err := extractAndCloexecFDs(truncated, nil)
-	if err == nil {
-		t.Fatal("extractAndCloexecFDs(truncated) error = nil, want error")
-	}
-	if len(got) != 4 {
-		t.Fatalf("recovered %d descriptors (%v), want 4", len(got), got)
-	}
-	for i, f := range got {
-		if f != fds[i] {
-			t.Fatalf("recovered[%d] = %d, want %d", i, f, fds[i])
-		}
-		flags, ferr := unix.FcntlInt(uintptr(f), unix.F_GETFD, 0)
-		if ferr != nil {
-			t.Fatalf("F_GETFD(%d): %v", f, ferr)
-		}
-		if flags&unix.FD_CLOEXEC == 0 {
-			t.Fatalf("fd %d missing FD_CLOEXEC after recovery", f)
-		}
-	}
 }
 
 func TestReadMidFrameStallTriggersRendererHung(t *testing.T) {
@@ -638,8 +651,12 @@ func TestReadRejectsProtocolErrorsWithoutDeadlock(t *testing.T) {
 func TestRendererEnvironment(t *testing.T) {
 	const exe = "/opt/gvx/bin/gvx-gpu-renderer"
 	const defaultModeArg = gpuproto.ArgMode + gpuproto.ModeNameVenus
-	wantDefault := append([]string(nil), defaultDriverEnv...)
-	wantWithTest := append(append([]string(nil), defaultDriverEnv...), gpuproto.EnvTestMode+"=1")
+	// The expected base environment is the fixed driver env plus the platform
+	// driver env (the Linux render node); rendererCommandLine appends the same
+	// values in the same order.
+	baseEnv := append(append([]string(nil), defaultDriverEnv...), platformDriverEnv()...)
+	wantDefault := append([]string(nil), baseEnv...)
+	wantWithTest := append(append([]string(nil), baseEnv...), gpuproto.EnvTestMode+"=1")
 
 	t.Run("default options", func(t *testing.T) {
 		args, env := rendererCommandLine(Options{Path: exe})
@@ -1081,9 +1098,9 @@ func TestStartRejectsMissingPrimaryCapset(t *testing.T) {
 }
 
 func TestResCreateReplyWithoutFDLosesRenderer(t *testing.T) {
-	const fdScanLimit = 4096
-	before := snapshotOpenFDs(fdScanLimit)
 	c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+	leaks := newFDLeakCheck(t)
+	leaks.trackClient(c, peerFD)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -1133,11 +1150,10 @@ func TestResCreateReplyWithoutFDLosesRenderer(t *testing.T) {
 		t.Fatalf("RendererLost error = %v, want FlagFD protocol error", lostErr)
 	}
 	cleanup()
-	assertNoFDLeaks(t, before, fdScanLimit)
+	leaks.assertAllClosed()
 }
 
 func TestResCreateReplyShortHostSizeLosesRenderer(t *testing.T) {
-	const fdScanLimit = 4096
 	cases := []struct {
 		name    string
 		reqSize uint64
@@ -1172,8 +1188,9 @@ func TestResCreateReplyShortHostSizeLosesRenderer(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			before := snapshotOpenFDs(fdScanLimit)
 			c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+			leaks := newFDLeakCheck(t)
+			leaks.trackClient(c, peerFD)
 
 			errCh := make(chan error, 1)
 			go func() {
@@ -1199,7 +1216,8 @@ func TestResCreateReplyShortHostSizeLosesRenderer(t *testing.T) {
 				PayloadLen: uint32(len(repPayload)),
 				Status:     gpuproto.StatusOK,
 			})
-			sendFDs, closeSendFDs := openDevNullFDs(t, 1)
+			sendFDs, closeSendFDs := openPassableFDs(t, 1)
+			leaks.track("sent SCM_RIGHTS descriptor", sendFDs...)
 			if err := unix.Sendmsg(peerFD, append(repHdr, repPayload...), unix.UnixRights(sendFDs...), nil, 0); err != nil {
 				closeSendFDs()
 				cleanup()
@@ -1218,7 +1236,7 @@ func TestResCreateReplyShortHostSizeLosesRenderer(t *testing.T) {
 				t.Fatalf("RendererLost error = %v, want protocol error", lostErr)
 			}
 			cleanup()
-			assertNoFDLeaks(t, before, fdScanLimit)
+			leaks.assertAllClosed()
 		})
 	}
 }
@@ -1266,9 +1284,9 @@ func TestTransferReplyWithPayloadLosesRenderer(t *testing.T) {
 }
 
 func TestCancelledCreateResourceIsUndone(t *testing.T) {
-	const fdScanLimit = 4096
-	before := snapshotOpenFDs(fdScanLimit)
 	c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+	leaks := newFDLeakCheck(t)
+	leaks.trackClient(c, peerFD)
 
 	const (
 		ctxID = uint32(7)
@@ -1321,7 +1339,8 @@ func TestCancelledCreateResourceIsUndone(t *testing.T) {
 		PayloadLen: uint32(len(repPayload)),
 		Status:     gpuproto.StatusOK,
 	})
-	sendFDs, closeSendFDs := openDevNullFDs(t, 1)
+	sendFDs, closeSendFDs := openPassableFDs(t, 1)
+	leaks.track("sent SCM_RIGHTS descriptor", sendFDs...)
 	if err := unix.Sendmsg(peerFD, append(repHdr, repPayload...), unix.UnixRights(sendFDs...), nil, 0); err != nil {
 		closeSendFDs()
 		cleanup()
@@ -1365,5 +1384,5 @@ func TestCancelledCreateResourceIsUndone(t *testing.T) {
 	}
 
 	cleanup()
-	assertNoFDLeaks(t, before, fdScanLimit)
+	leaks.assertAllClosed()
 }

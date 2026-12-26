@@ -1,6 +1,6 @@
 # GPU Renderer (`gvx-gpu-renderer`)
 
-`ext/workers/gpu-renderer/` builds the confined macOS GPU renderer executable (`gvx-gpu-renderer`) and its `libvulkan.dylib` shim for `darwin/arm64`. The build links `virglrenderer` (`venus` and `vrend`) and `libepoxy` statically and bundles KosmicKrisp (`libvulkan_kosmickrisp.dylib`).
+`ext/workers/gpu-renderer/` builds the `gvx-gpu-renderer` worker executable for macOS and Linux. The macOS bundle (`darwin/arm64`) adds the `libvulkan.dylib` shim, links `virglrenderer` (`venus` and `vrend`) and `libepoxy` statically, and bundles KosmicKrisp (`libvulkan_kosmickrisp.dylib`). The Linux build (`linux/amd64`, `linux/arm64`) is a VirGL-only EGL/GBM worker with seccomp confinement. The two platforms share the protocol, wire, self-test, and `virglrenderer` sources under `src/`.
 
 ## Build Modes (Descriptive Module)
 
@@ -41,3 +41,74 @@ scripts/gpu/build-renderer.sh
 build/gpu/gvx-gpu-renderer/bin/gvx-gpu-renderer --selftest
 build/gpu/gvx-gpu-renderer/bin/gvx-gpu-renderer --selftest --mode=virgl
 ```
+
+## Linux Build Dependencies (Descriptive Module)
+
+The Linux worker is a C11 program built with Meson and Ninja. It uses the system pkg-config modules below; the verified host was Debian 13 on `linux/amd64`.
+
+| Requirement | pkg-config module | Debian/Ubuntu package | Notes |
+| :--- | :--- | :--- | :--- |
+| EGL | `egl` | `libegl-dev` | Creates the platform GL contexts through EGL. |
+| GBM | `gbm` | `libgbm-dev` | Allocates render buffers for the EGL/GBM backend. |
+| libepoxy | `epoxy` | `libepoxy-dev` | Loads OpenGL and EGL function pointers. |
+| libdrm | `libdrm`, `libdrm_amdgpu` | `libdrm-dev` | Auto-detected by the `virglrenderer` subproject; present in the verified build. |
+| Python YAML | `python3` with PyYAML | `python3-yaml` | `virglrenderer` configure-time module check. |
+| Build tools | not a module | `meson`, `ninja-build`, `pkg-config`, `gcc` | Meson, Ninja, pkg-config, and the C11 compiler. |
+
+The worker directly declares `egl`, `gbm`, `epoxy`, and `threads` in `meson.build`. The `threads` dependency is part of libc and needs no separate package. The pinned `virglrenderer` subproject sets `venus=false`, `vrend=true`, and empty `platforms=`. It builds only the VirGL renderer, with Venus, video, and the EGL/GLX winsys disabled. The apt line installs build dependencies, not a worker package.
+
+## Linux Build and Verification (Procedural Module)
+
+The Linux worker builds from a pinned `virglrenderer` checkout in Meson's `subprojects/` directory. The same lock file pins the macOS script, but the Linux build runs the fetch and Meson steps directly and does not edit or run `scripts/gpu/build-renderer.sh`.
+
+> [!IMPORTANT]
+> This procedure builds from source. `meson test` needs no GPU. The worker's `--selftest` needs a host render node such as `/dev/dri/renderD128`, but does not start a guest.
+
+1. Install the Meson, Ninja, pkg-config, C compiler, Python YAML, and graphics development packages.
+2. Read the pinned `virglrenderer` URL and commit from [`third_party.lock`](third_party.lock). Clone and detach that commit in the worker's Meson `subprojects/` directory.
+3. Configure and compile the worker from the repository root.
+4. Run the host-side Meson test. It needs no render node.
+5. Point an `ext_gpu` `rungvx` at the built worker, or set `GVX_GPU_RENDERER`.
+
+```bash
+# 1. Build dependencies (Debian/Ubuntu package names).
+sudo apt-get install --no-install-recommends \
+  meson ninja-build pkg-config gcc python3-yaml \
+  libegl-dev libgbm-dev libepoxy-dev libdrm-dev
+```
+
+```bash
+# 2. Fetch the pinned virglrenderer checkout. third_party.lock also holds dotted
+#    TOOLCHAIN.* and BOTTLE.* keys that a shell cannot source, so read the two
+#    simple keys with sed instead of sourcing the whole file.
+lock=ext/workers/gpu-renderer/third_party.lock
+url=$(sed -n 's/^VIRGLRENDERER_URL=//p' "$lock")
+commit=$(sed -n 's/^VIRGLRENDERER_COMMIT=//p' "$lock")
+mkdir -p ext/workers/gpu-renderer/subprojects
+git clone "$url" ext/workers/gpu-renderer/subprojects/virglrenderer
+git -C ext/workers/gpu-renderer/subprojects/virglrenderer checkout --detach "$commit"
+```
+
+The checkout is the unmodified pinned commit. `scripts/gpu/build-renderer.sh` applies its own macOS patch series and driver staging, but the Linux Meson flow does not run that script.
+
+```bash
+# 3. Configure and compile. build_info is an optional label of at most 55 bytes.
+meson setup build/linux ext/workers/gpu-renderer -Dbuild_info=linux-virgl
+meson compile -C build/linux
+```
+
+The executable is `build/linux/gvx-gpu-renderer`. Meson 1.3 or newer is required; the verified host used Meson 1.7.0, Ninja 1.12.1, and GCC 14.2.0 on Debian 13.
+
+```bash
+# 4. Host-side verification: the seccomp confinement test needs no render node.
+meson test -C build/linux
+```
+
+The `confine-linux-seccomp` test prints `1/1 confine-linux-seccomp OK` and `Ok: 1`. The worker's own `--selftest` opens the EGL/GBM render node and fails on a host without `/dev/dri/renderD128`, so it is not a hardware-free check.
+
+```bash
+# 5. Wire an ext_gpu rungvx to the locally built worker.
+rungvx run -gpu=virgl -gpu-renderer="$PWD/build/linux/gvx-gpu-renderer" IMAGE [COMMAND...]
+```
+
+On Linux only `-gpu=virgl` runs, on the `kvm` or `systrap` backend with guest Mesa (`libgl1-mesa-dri`, `libegl-mesa0`). `-gpu-renderer` or `GVX_GPU_RENDERER` locates the worker, and the worker alone opens the host render node. Section 4.15 of [`docs/cli.md`](../../../docs/cli.md) lists the runtime limits and renderer search paths.

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
+//go:build (darwin || linux) && !android
 
 package gpurender
 
@@ -56,6 +56,9 @@ func rendererCommandLine(opts Options) (args, env []string) {
 	}
 	// Keep env non-nil so exec.Cmd does not inherit os.Environ().
 	env = append([]string{}, defaultDriverEnv...)
+	// Platform driver variables (the Linux render node) are a narrow allowlist
+	// over the ambient environment, appended before the test-mode variables.
+	env = append(env, platformDriverEnv()...)
 	needTestMode := opts.TestOps
 	if opts.StallFences {
 		args = append(args, gpuproto.ArgStallFences)

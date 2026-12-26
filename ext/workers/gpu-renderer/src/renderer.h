@@ -21,17 +21,24 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <vulkan/vulkan.h>
 
+/* The bundled Vulkan driver and vk_probe/self-test are Venus/macOS only. */
+#if defined(__APPLE__)
+#include <vulkan/vulkan.h>
+#endif
+
+#include "confine.h"
 #include "gvx_gpu_protocol.h"
 #include "virglrenderer.h"
 
 /* Real paths of the bundle that holds this executable. */
 struct bundle {
 	char root[PATH_MAX];    /* <root>/bin/gvx-gpu-renderer */
-	char lib_dir[PATH_MAX]; /* <root>/lib */
+	char lib_dir[PATH_MAX]; /* <root>/lib; ignored by Linux confine_apply */
+#if defined(__APPLE__)
 	void *vulkan;           /* dlopen handle of libvulkan.dylib; never closed */
 	PFN_vkGetInstanceProcAddr get_instance_proc_addr;
+#endif
 };
 
 /*
@@ -46,14 +53,6 @@ int bundle_locate(struct bundle *b);
  * stderr and returns -1 on failure.
  */
 int bundle_load_vulkan(struct bundle *b);
-
-/*
- * Applies the renderer Seatbelt profile and resource limits.
- * bundle_dir is the real path of the readable bundle directory.
- * Writes one line to err and returns -1 on failure.
- * The kernel keeps the profile until process exit.
- */
-int confine_apply(const char *bundle_dir, char *err, size_t err_len);
 
 /*
  * Creates a VkInstance and VkDevice with VK_EXT_external_memory_host (and

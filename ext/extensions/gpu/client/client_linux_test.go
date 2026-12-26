@@ -1,0 +1,147 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build linux && !android
+
+package gpurender
+
+import (
+	"net"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
+)
+
+func envValue(env []string, key string) (string, bool) {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return strings.TrimPrefix(kv, prefix), true
+		}
+	}
+	return "", false
+}
+
+func TestLinuxRenderNodeEnvironment(t *testing.T) {
+	const exe = "/opt/gvx/bin/gvx-gpu-renderer"
+
+	t.Run("default render node and virgl argv", func(t *testing.T) {
+		t.Setenv(EnvRenderNode, "")
+		args, env := rendererCommandLine(Options{Path: exe, Mode: gpuproto.ModeVirgl})
+
+		if !slices.Contains(args, gpuproto.ArgMode+gpuproto.ModeNameVirgl) {
+			t.Fatalf("args = %v, want virgl mode argument", args)
+		}
+		node, ok := envValue(env, EnvRenderNode)
+		if !ok {
+			t.Fatalf("renderer env %v missing %s", env, EnvRenderNode)
+		}
+		if node != DefaultRenderNode {
+			t.Fatalf("%s = %q, want default %q", EnvRenderNode, node, DefaultRenderNode)
+		}
+		// The child environment is scrubbed: no ambient host variable such as
+		// PATH reaches the renderer.
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "PATH=") {
+				t.Fatalf("scrubbed renderer env inherited PATH: %v", env)
+			}
+		}
+	})
+
+	t.Run("ambient render node overrides default", func(t *testing.T) {
+		t.Setenv(EnvRenderNode, "/dev/dri/renderD129")
+		_, env := rendererCommandLine(Options{Path: exe, Mode: gpuproto.ModeVirgl})
+
+		node, ok := envValue(env, EnvRenderNode)
+		if !ok {
+			t.Fatalf("renderer env %v missing %s", env, EnvRenderNode)
+		}
+		if node != "/dev/dri/renderD129" {
+			t.Fatalf("%s = %q, want /dev/dri/renderD129", EnvRenderNode, node)
+		}
+		if slices.ContainsFunc(env, func(kv string) bool {
+			v, ok := envValue([]string{kv}, EnvRenderNode)
+			return ok && v == DefaultRenderNode
+		}) {
+			t.Fatalf("override env still carries the default node: %v", env)
+		}
+	})
+
+	t.Run("test mode adds its flag env without a render node change", func(t *testing.T) {
+		t.Setenv(EnvRenderNode, "")
+		_, env := rendererCommandLine(Options{Path: exe, Mode: gpuproto.ModeVirgl, TestOps: true})
+		if node, ok := envValue(env, EnvRenderNode); !ok || node != DefaultRenderNode {
+			t.Fatalf("render node env = %q,%v, want %q", node, ok, DefaultRenderNode)
+		}
+		if !slices.Contains(env, gpuproto.EnvTestMode+"=1") {
+			t.Fatalf("env = %v, want %s=1", env, gpuproto.EnvTestMode)
+		}
+	})
+}
+
+func TestRecvMsgFDReturnsTheSocketDescriptor(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	unix.CloseOnExec(fds[0])
+	unix.CloseOnExec(fds[1])
+
+	parentFile := os.NewFile(uintptr(fds[0]), "recvfd-test")
+	conn, err := net.FileConn(parentFile)
+	_ = parentFile.Close()
+	if err != nil {
+		t.Fatalf("FileConn: %v", err)
+	}
+	defer conn.Close()
+	uc, ok := conn.(*net.UnixConn)
+	if !ok {
+		t.Fatalf("connection type %T, want *net.UnixConn", conn)
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn: %v", err)
+	}
+
+	c := &Client{raw: raw}
+	fd := c.RecvMsgFD()
+	if fd < 0 {
+		t.Fatalf("RecvMsgFD = %d, want a live descriptor", fd)
+	}
+
+	var want uintptr
+	if err := raw.Control(func(f uintptr) { want = f }); err != nil {
+		t.Fatalf("RawConn.Control: %v", err)
+	}
+	if fd != int(want) {
+		t.Fatalf("RecvMsgFD = %d, want the raw socket fd %d", fd, want)
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil {
+		t.Fatalf("F_GETFD(%d): %v", fd, err)
+	}
+
+	var nilClient *Client
+	if got := nilClient.RecvMsgFD(); got != -1 {
+		t.Fatalf("nil Client RecvMsgFD = %d, want -1", got)
+	}
+	if got := (&Client{}).RecvMsgFD(); got != -1 {
+		t.Fatalf("Client with nil raw RecvMsgFD = %d, want -1", got)
+	}
+}

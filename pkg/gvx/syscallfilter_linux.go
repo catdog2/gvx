@@ -605,14 +605,41 @@ func helperChildSeccompRules(helperPIDs []int) seccomp.SyscallRules {
 // extensionSeccompRules allows SYS_RECVMSG pinned to each pre-opened extension
 // socketpair descriptor via seccomp.EqualTo. It never adds SYS_SENDMSG, because
 // seccomp cannot inspect SCM_RIGHTS payloads and must prevent descriptor leaks.
+//
+// A locked-down Sentry that imports an extension-produced memfd (the VirGL
+// renderer passes blobs to the Sentry over SCM_RIGHTS) first queries the
+// received descriptor's seals with fcntl(F_GET_SEALS); pkg/gvx/shm does this in
+// mapBackingFD. The base and embedder fcntl rules allow only F_GETFL, F_GETFD,
+// F_SETFL, F_SETFD, and F_DUPFD_CLOEXEC, so without this read-only companion the
+// default-deny filter kills the process on the first blob import. The received
+// memfd number is allocated by the kernel and is not one of the pinned
+// socketpair descriptors, so it cannot be matched with seccomp.EqualTo; the
+// query is allowed on any non-negative descriptor with the unused third
+// argument fixed to zero. It is added only when at least one valid RecvMsgFD
+// grant is active, because extension memfds arrive only on those sockets. The
+// mutating F_ADD_SEALS command and SYS_SENDMSG are never matched.
 func extensionSeccompRules(recvMsgFDs []int) seccomp.SyscallRules {
 	rules := seccomp.MakeSyscallRules(nil)
+	validFDs := 0
 	for _, fd := range recvMsgFDs {
 		if fd < 0 {
 			continue
 		}
+		validFDs++
 		rules.Add(unix.SYS_RECVMSG, seccomp.PerArg{
 			seccomp.EqualTo(uintptr(fd)),
+		})
+	}
+	if validFDs > 0 {
+		// fcntl(fd, F_GET_SEALS, 0): read-only seal query on a received memfd.
+		// The fd is the dynamically allocated SCM_RIGHTS descriptor and not a
+		// reserved socketpair number, so match it as a non-negative descriptor
+		// and pin the command and its ignored third argument instead. This does
+		// not allow F_ADD_SEALS, which mutates seal state.
+		rules.Add(unix.SYS_FCNTL, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.EqualTo(unix.F_GET_SEALS),
+			seccomp.EqualTo(0),
 		})
 	}
 	return rules
