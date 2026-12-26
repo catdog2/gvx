@@ -90,7 +90,7 @@ static bool check_virgl_context(char *detail, size_t detail_len)
 	}
 
 	struct stat st;
-	if (fstat(blob_fd, &st) != 0) {
+	if (confine_fstat(blob_fd, &st) != 0) {
 		snprintf(detail, detail_len, "fstat: %s", strerror(errno));
 		goto cleanup;
 	}
@@ -317,7 +317,7 @@ static bool check_virgl_resource(struct virgl_selftest_state *st,
 	}
 
 	struct stat fst;
-	if (fstat(res_fd, &fst) != 0) {
+	if (confine_fstat(res_fd, &fst) != 0) {
 		(void)close(res_fd);
 		snprintf(detail, detail_len, "fstat: %s", strerror(errno));
 		return false;

@@ -18,6 +18,16 @@
 #define GVX_GPU_CONFINE_H
 
 #include <stddef.h>
+#include <sys/stat.h>
+
+/*
+ * Queries descriptor metadata within the confinement boundary. On Linux,
+ * libc's fstat() may dispatch to newfstatat(AT_EMPTY_PATH), which the seccomp
+ * filter denies, so this uses the allowlisted raw SYS_fstat syscall with
+ * compile-time native stat ABI checks. On macOS it forwards to fstat().
+ * Returns 0 or -1 with errno set.
+ */
+int confine_fstat(int fd, struct stat *st);
 
 #if defined(__linux__)
 #include <stdbool.h>
@@ -40,9 +50,9 @@ int confine_apply(int render_fd, int control_fd, char *err, size_t err_len);
 /*
  * Reads the selected render node descriptor and rejects startup when any
  * other descriptor in /proc/self/fd refers to a DRM or accel character device.
- * Used after EGL/GBM initialization; confine_apply repeats the scan before
- * and after installing the seccomp filter. Returns 0 or -1 with a message in
- * err.
+ * Used after EGL/GBM initialization; confine_apply repeats the scan with full
+ * descriptor roles before and after installing the seccomp filter. Returns 0
+ * or -1 with a message in err.
  */
 int confine_validate_render_node_fds(int render_fd, char *err, size_t err_len);
 
@@ -62,6 +72,28 @@ enum confine_fd_class {
 bool confine_rdev_is_render_node(dev_t rdev);
 enum confine_fd_class confine_classify_fd(mode_t mode, dev_t rdev,
                                            dev_t target_rdev);
+
+/*
+ * Explicit roles permitted for descriptors retained at the serving boundary.
+ * stdio covers only fds 0 to 2 with caller-supplied regular or FIFO streams,
+ * /dev/null, or a conventional tty character device. control is the exact
+ * inherited serving socket; proc scan is the exact pre-opened /proc/self/fd
+ * directory. selected node is any character device to the selected render
+ * node. Everything else is unexpected and fails closed; there is no generic
+ * close-on-exec helper role, so arbitrary retained files, devices, and
+ * anonymous descriptors are rejected regardless of descriptor flags.
+ */
+enum confine_fd_role {
+	CONFINE_FD_ROLE_UNEXPECTED = 0,
+	CONFINE_FD_ROLE_STDIO,
+	CONFINE_FD_ROLE_CONTROL,
+	CONFINE_FD_ROLE_PROC_SCAN,
+	CONFINE_FD_ROLE_SELECTED_NODE,
+};
+
+enum confine_fd_role confine_classify_role(int fd, mode_t mode, dev_t rdev,
+                                           dev_t target_rdev,
+                                           int control_fd, int proc_fd_dir);
 
 /*
  * Disables core dumps and dumpability for the worker. Factored so the
@@ -94,13 +126,61 @@ int confine_install_fd_policy(const struct confine_fd_policy *policy,
                               char *err, size_t err_len);
 
 /*
+ * Bounded snapshot of every descriptor role intended to survive confinement.
+ * The maximum covers the selected render-node descriptors plus the three
+ * standard streams, the serving socket, and the pinned scan directory.
+ */
+#define CONFINE_MAX_DRM_FDS 64u
+#define CONFINE_MAX_RETAINED_FDS (CONFINE_MAX_DRM_FDS + 5u)
+
+struct confine_fd_identity {
+	dev_t dev;
+	ino_t ino;
+	mode_t type;
+	dev_t rdev;
+};
+
+struct confine_retained_fd {
+	int fd;
+	enum confine_fd_role role;
+	struct confine_fd_identity identity;
+};
+
+struct confine_fd_snapshot {
+	struct confine_retained_fd entries[CONFINE_MAX_RETAINED_FDS];
+	size_t count;
+};
+
+/*
+ * Snapshots the expected retained descriptor roles and identities for policy
+ * and the caller-supplied standard streams before seccomp TSYNC. Standard
+ * streams are inspected on fds 0 to 2 only: a closed standard stream is
+ * recorded as absent, while a deleted stream keeps its open file identity.
+ * Non-stdio descriptors outside policy are deliberately not recorded here;
+ * production's pre-TSYNC scan rejects them separately. Returns 0 or -1 with a
+ * message in err.
+ */
+int confine_snapshot_fd_roles(const struct confine_fd_policy *policy,
+                              dev_t target_rdev,
+                              struct confine_fd_snapshot *out,
+                              char *err, size_t err_len);
+
+/* Returns true when both snapshots contain the same roles and identities. */
+bool confine_fd_snapshots_equal(const struct confine_fd_snapshot *expected,
+                                const struct confine_fd_snapshot *actual);
+
+/*
  * Production post-TSYNC recheck for the installed fd policy. Verifies that
  * the pinned /proc/self/fd directory still has the expected directory identity
  * (proc_dir_dev and proc_dir_ino), that every granted descriptor and the
- * control socket still have their expected identity, and that a fresh scan
- * through the pinned directory finds no unexpected DRM or accel descriptor.
- * The GPU-free selftest calls this under the installed filter with a stand-in
- * descriptor and control socket.
+ * control socket still have their expected identity, that a fresh scan
+ * through the pinned directory finds only permitted descriptor roles, and
+ * that every retained role and identity exactly matches the pre-TSYNC
+ * snapshot. A closed standard stream must remain absent, and an extra role,
+ * missing role, or changed identity fails closed. The retained selected-node
+ * descriptor set must exactly equal the granted set. The GPU-free selftest
+ * calls this under the installed filter with a stand-in descriptor and
+ * control socket.
  */
 int confine_recheck_fd_policy(const struct confine_fd_policy *policy,
                               dev_t target_rdev,
@@ -108,6 +188,7 @@ int confine_recheck_fd_policy(const struct confine_fd_policy *policy,
                               ino_t control_ino,
                               dev_t proc_dir_dev,
                               ino_t proc_dir_ino,
+                              const struct confine_fd_snapshot *expected,
                               char *err, size_t err_len);
 #else
 /* Applies Seatbelt to the initialized renderer before it reads guest requests. */

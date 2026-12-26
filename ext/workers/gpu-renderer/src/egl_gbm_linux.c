@@ -52,8 +52,10 @@
 /*
  * GVX_GPU_RENDER_NODE selects the host DRM render node. The Go client passes
  * the operator value or this same default in the child environment. The
- * renderer requires a real render node (DRM major 226, minor 128 and up); it
- * never falls back to a card node, a generic device, or a software renderer.
+ * renderer requires a real render node (DRM major 226, minor 128 and up) and
+ * does not substitute a card node or generic device. The probe context rejects
+ * empty GL strings and known Mesa software renderer names; it does not verify
+ * hardware acceleration for other EGL implementations.
  */
 #define GVX_GPU_RENDER_NODE_ENV "GVX_GPU_RENDER_NODE"
 #define GVX_GPU_RENDER_NODE_DEFAULT "/dev/dri/renderD128"
@@ -120,8 +122,9 @@ static int open_render_node(char *err, size_t err_len)
 
 /*
  * Creates the GBM device, EGL platform display, and a probe GL context, then
- * verifies the renderer is hardware-accelerated. Mirrors gl_cgl_init. Leaves
- * no context current and keeps the display/config for later context creation.
+ * rejects empty or known Mesa software renderer strings. Mirrors gl_cgl_init.
+ * Leaves no context current and keeps the display/config for later context
+ * creation.
  */
 int gl_cgl_init(char *err, size_t err_len)
 {

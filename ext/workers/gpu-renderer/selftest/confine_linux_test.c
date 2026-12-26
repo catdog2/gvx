@@ -40,6 +40,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -57,7 +58,7 @@
 /*
  * Local generic ioctl request with the DRM ioctl type number 'd'. The seccomp
  * filter classifies ioctl requests by their type field, so the GPU-free test
- * does not need libdrm or a kernel DRM UAPI header. /dev/null has no ioctl
+ * does not need libdrm or a kernel DRM UAPI header. /dev/zero has no ioctl
  * handler and returns ENOTTY when this request reaches the kernel.
  */
 #define GVX_SELFTEST_DRM_IOCTL _IOWR('d', 0x00, int)
@@ -81,6 +82,55 @@ static void check_denied(const char *name, long rc, int err)
 	}
 	g_failures++;
 	printf("FAIL %s: rc=%ld errno=%d (%s)\n", name, rc, err, strerror(err));
+}
+
+/*
+ * Verifies the raw native SYS_fstat helper against libc fstat before
+ * confinement. A struct stat ABI mismatch would show up as different metadata
+ * even though the compile-time layout checks passed for the built headers.
+ */
+static bool native_stat_matches_libc(int fd)
+{
+	struct stat libc_st, native_st;
+	if (fstat(fd, &libc_st) != 0 || confine_fstat(fd, &native_st) != 0) {
+		printf("native stat probe fd %d: %s\n", fd, strerror(errno));
+		return false;
+	}
+	return libc_st.st_dev == native_st.st_dev &&
+	       libc_st.st_ino == native_st.st_ino &&
+	       libc_st.st_nlink == native_st.st_nlink &&
+	       libc_st.st_mode == native_st.st_mode &&
+	       libc_st.st_uid == native_st.st_uid &&
+	       libc_st.st_gid == native_st.st_gid &&
+	       libc_st.st_rdev == native_st.st_rdev &&
+	       libc_st.st_size == native_st.st_size &&
+	       libc_st.st_blksize == native_st.st_blksize &&
+	       libc_st.st_blocks == native_st.st_blocks;
+}
+
+/* Production recheck expected to succeed: print its error when it does not. */
+static void check_recheck_ok(const char *name, int rc, const char *err)
+{
+	if (rc == 0) {
+		printf("PASS %s\n", name);
+		return;
+	}
+	g_failures++;
+	printf("FAIL %s: %s\n", name,
+	       err != NULL && err[0] != '\0' ? err : "unknown recheck failure");
+}
+
+/* Production recheck expected to reject with a diagnostic matching want. */
+static void check_recheck_rejects(const char *name, int rc, const char *err,
+                                  const char *want)
+{
+	if (rc != 0 && err != NULL && strstr(err, want) != NULL) {
+		printf("PASS %s\n", name);
+		return;
+	}
+	g_failures++;
+	printf("FAIL %s: rc=%d err=%s (want rejection containing \"%s\")\n",
+	       name, rc, err != NULL && err[0] != '\0' ? err : "<empty>", want);
 }
 
 /*
@@ -112,7 +162,14 @@ static bool check_production_dumpability(void)
 		_exit(0);
 	}
 	int status = 0;
-	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	pid_t waited = -1;
+	do {
+		waited = waitpid(pid, &status, 0);
+	} while (waited < 0 && errno == EINTR);
+	if (waited != pid) {
+		printf("FAIL production-dumpability: waitpid: %s\n",
+		       waited < 0 ? strerror(errno) : "unexpected child");
+		return false;
 	}
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
 		return true;
@@ -159,6 +216,200 @@ static void check_drm_classification(void)
 	      !confine_rdev_is_render_node(makedev(226, 0)));
 	check("render-node-helper-rejects-accel",
 	      !confine_rdev_is_render_node(makedev(261, 0)));
+}
+
+/* Covers the explicit retained descriptor roles with synthetic file modes. */
+static void check_fd_roles(void)
+{
+	const dev_t target = makedev(226, 128);
+	const dev_t null_rdev = makedev(1, 3);
+	const dev_t other_chr = makedev(1, 5); /* /dev/zero: not conventional stdio */
+	const dev_t tty_pts = makedev(136, 0);
+	const dev_t tty_console = makedev(4, 1);
+	const dev_t tty_alt = makedev(5, 0);
+	const mode_t reg = S_IFREG | 0600;
+	const mode_t fifo = S_IFIFO | 0600;
+	const mode_t chr = S_IFCHR | 0600;
+	const mode_t dir = S_IFDIR | 0700;
+	const mode_t sock = S_IFSOCK | 0600;
+	const mode_t blk = S_IFBLK | 0600;
+	const mode_t anon = 0600;
+
+	check("role-selected-device",
+	      confine_classify_role(8, chr, target, target, 3, 9) ==
+	          CONFINE_FD_ROLE_SELECTED_NODE);
+	check("role-control-socket",
+	      confine_classify_role(3, sock, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_CONTROL);
+	check("role-control-requires-socket",
+	      confine_classify_role(3, reg, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-proc-scan-dir",
+	      confine_classify_role(9, dir, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_PROC_SCAN);
+	check("role-proc-scan-requires-dir",
+	      confine_classify_role(9, reg, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+
+	/* Caller-supplied standard streams on fds 0 to 2. */
+	check("role-stdio-regular",
+	      confine_classify_role(1, reg, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_STDIO);
+	check("role-stdio-fifo-anon-pipe",
+	      confine_classify_role(0, fifo, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_STDIO);
+	check("role-stdio-dev-null",
+	      confine_classify_role(2, chr, null_rdev, target, 3, 9) ==
+	          CONFINE_FD_ROLE_STDIO);
+	check("role-stdio-tty-pts",
+	      confine_classify_role(0, chr, tty_pts, target, 3, 9) ==
+	          CONFINE_FD_ROLE_STDIO);
+	check("role-stdio-tty-console",
+	      confine_classify_role(1, chr, tty_console, target, 3, 9) ==
+	          CONFINE_FD_ROLE_STDIO);
+	check("role-stdio-tty-alt",
+	      confine_classify_role(2, chr, tty_alt, target, 3, 9) ==
+	          CONFINE_FD_ROLE_STDIO);
+	check("role-stdio-rejects-other-char",
+	      confine_classify_role(1, chr, other_chr, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-stdio-rejects-socket",
+	      confine_classify_role(1, sock, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-stdio-rejects-dir",
+	      confine_classify_role(1, dir, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-stdio-rejects-block",
+	      confine_classify_role(1, blk, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-stdio-rejects-anon-inode",
+	      confine_classify_role(1, anon, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+
+	/*
+	 * No generic close-on-exec helper role: non-stdio descriptors are
+	 * unexpected regardless of type or flags, including former helper
+	 * fixtures such as close-on-exec regular files, pipes, devices, and
+	 * anonymous inodes.
+	 */
+	check("role-reject-nonstdio-regular",
+	      confine_classify_role(8, reg, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-nonstdio-fifo",
+	      confine_classify_role(8, fifo, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-nonstdio-dev-null",
+	      confine_classify_role(8, chr, null_rdev, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-nonstdio-tty",
+	      confine_classify_role(8, chr, tty_pts, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-nonstdio-anon-inode",
+	      confine_classify_role(8, anon, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-nonstdio-socket",
+	      confine_classify_role(8, sock, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-nonstdio-dir",
+	      confine_classify_role(8, dir, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-nonstdio-block",
+	      confine_classify_role(8, blk, 0, target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-primary-card",
+	      confine_classify_role(8, chr, makedev(226, 0), target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-control-node",
+	      confine_classify_role(8, chr, makedev(226, 64), target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-other-render-node",
+	      confine_classify_role(8, chr, makedev(226, 129), target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-reject-accel-node",
+	      confine_classify_role(8, chr, makedev(261, 0), target, 3, 9) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+}
+
+/*
+ * Covers snapshot equality, including deleted and closed standard-stream
+ * rules, with synthetic bounded fixtures.
+ */
+static void check_fd_snapshot_equality(void)
+{
+	struct confine_fd_identity stdio_reg = {
+		.dev = 6, .ino = 100, .type = S_IFREG, .rdev = 0,
+	};
+	struct confine_fd_identity stdio_pipe = {
+		.dev = 7, .ino = 101, .type = S_IFIFO, .rdev = 0,
+	};
+	struct confine_fd_identity control_sock = {
+		.dev = 8, .ino = 102, .type = S_IFSOCK, .rdev = 0,
+	};
+	struct confine_fd_snapshot base;
+	memset(&base, 0, sizeof(base));
+	base.count = 3;
+	base.entries[0] = (struct confine_retained_fd){
+		.fd = STDIN_FILENO,
+		.role = CONFINE_FD_ROLE_STDIO,
+		.identity = stdio_reg,
+	};
+	base.entries[1] = (struct confine_retained_fd){
+		.fd = STDOUT_FILENO,
+		.role = CONFINE_FD_ROLE_STDIO,
+		.identity = stdio_pipe,
+	};
+	base.entries[2] = (struct confine_retained_fd){
+		.fd = 3,
+		.role = CONFINE_FD_ROLE_CONTROL,
+		.identity = control_sock,
+	};
+
+	struct confine_fd_snapshot actual = base;
+	check("snapshot-equal-same-roles-identities",
+	      confine_fd_snapshots_equal(&base, &actual));
+
+	/* A standard stream closed before the snapshot stays absent. */
+	struct confine_fd_snapshot closed_a = base;
+	closed_a.entries[0] = closed_a.entries[1];
+	closed_a.entries[1] = closed_a.entries[2];
+	closed_a.count = 2;
+	struct confine_fd_snapshot closed_b = closed_a;
+	check("snapshot-equal-closed-standard-stream-absent",
+	      confine_fd_snapshots_equal(&closed_a, &closed_b));
+
+	actual = closed_a;
+	actual.entries[actual.count++] = base.entries[0];
+	check("snapshot-rejects-reintroduced-closed-stdio",
+	      !confine_fd_snapshots_equal(&closed_a, &actual));
+
+	actual = base;
+	actual.count = 2;
+	actual.entries[0] = base.entries[1];
+	actual.entries[1] = base.entries[2];
+	check("snapshot-rejects-missing-standard-stream",
+	      !confine_fd_snapshots_equal(&base, &actual));
+
+	actual = base;
+	actual.entries[0].identity.ino++;
+	check("snapshot-rejects-stdio-identity-change",
+	      !confine_fd_snapshots_equal(&base, &actual));
+
+	actual = base;
+	actual.entries[0].role = CONFINE_FD_ROLE_CONTROL;
+	check("snapshot-rejects-role-change",
+	      !confine_fd_snapshots_equal(&base, &actual));
+
+	actual = base;
+	actual.entries[actual.count++] = (struct confine_retained_fd){
+		.fd = 8,
+		.role = CONFINE_FD_ROLE_SELECTED_NODE,
+		.identity = {
+			.dev = 9, .ino = 103, .type = S_IFCHR,
+			.rdev = makedev(226, 128),
+		},
+	};
+	check("snapshot-rejects-extra-selected-node",
+	      !confine_fd_snapshots_equal(&base, &actual));
 }
 
 /* Reads/writes exactly len bytes, retrying EINTR. Returns 0 on success. */
@@ -248,7 +499,37 @@ int main(void)
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	check_drm_classification();
+	check_fd_roles();
+	check_fd_snapshot_equality();
 	check("production-dumpability", check_production_dumpability());
+
+	/*
+	 * Benign deleted standard-stream fixture: make stdin a regular file and
+	 * unlink it while keeping fd 0 open. Deletion does not change the open
+	 * file identity, so the pre-TSYNC snapshot and post-TSYNC recheck agree.
+	 */
+	char stdin_path[] = "/tmp/gvx-confine-stdio-XXXXXX";
+	int stdin_tmp = mkstemp(stdin_path);
+	if (stdin_tmp < 0 || unlink(stdin_path) != 0) {
+		printf("FATAL deleted stdin fixture: %s\n", strerror(errno));
+		if (stdin_tmp >= 0) {
+			close(stdin_tmp);
+		}
+		return 1;
+	}
+	if (stdin_tmp != STDIN_FILENO) {
+		if (dup2(stdin_tmp, STDIN_FILENO) < 0) {
+			printf("FATAL dup2 deleted stdin: %s\n", strerror(errno));
+			close(stdin_tmp);
+			return 1;
+		}
+		close(stdin_tmp);
+	}
+	struct stat deleted_stdin_st;
+	check("deleted-stdin-fixture-unlinked",
+	      fstat(STDIN_FILENO, &deleted_stdin_st) == 0 &&
+	          S_ISREG(deleted_stdin_st.st_mode) &&
+	          deleted_stdin_st.st_nlink == 0);
 
 	int peer_fd = -1;
 	if (setup_control_socket(&peer_fd) < 0) {
@@ -257,20 +538,28 @@ int main(void)
 	}
 
 	int go_pipe[2], res_pipe[2], new_pipe[2];
-	if (pipe(go_pipe) != 0 || pipe(res_pipe) != 0 || pipe(new_pipe) != 0) {
+	if (pipe2(go_pipe, O_CLOEXEC) != 0 || pipe2(res_pipe, O_CLOEXEC) != 0 ||
+	    pipe2(new_pipe, O_CLOEXEC) != 0) {
 		printf("FATAL pipe: %s\n", strerror(errno));
 		return 1;
 	}
 
 	/*
-	 * GPU-free prevalidated fds. Both open the same non-DRM file, so the
-	 * contrast below proves the grant is bound to the exact descriptor
-	 * number rather than the underlying file. They must exist before the
-	 * filter installs because open() is denied afterward.
+	 * GPU-free prevalidated fds. drm_standin is the selected-device stand-in
+	 * and normal_fd is an unrelated close-on-exec non-stdio descriptor that
+	 * the former generic helper role would have admitted. They are different
+	 * character devices, so the contrast proves the grant is bound to the
+	 * exact descriptor number rather than the file type. An extra descriptor
+	 * to the selected device exercises the exact-set check, and an inherited
+	 * regular file exercises the unexpected-role rejection. All must exist
+	 * before the filter because open() is denied afterward.
 	 */
-	int drm_standin = open("/dev/null", O_RDWR);
-	int normal_fd = open("/dev/null", O_RDWR);
-	if (drm_standin < 0 || normal_fd < 0) {
+	int drm_standin = open("/dev/zero", O_RDWR);
+	int normal_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+	int extra_drm = open("/dev/zero", O_RDWR | O_CLOEXEC);
+	int inherited_fd = open("/etc/passwd", O_RDONLY);
+	if (drm_standin < 0 || normal_fd < 0 || extra_drm < 0 ||
+	    inherited_fd < 0) {
 		printf("FATAL open standin: %s\n", strerror(errno));
 		return 1;
 	}
@@ -283,7 +572,7 @@ int main(void)
 
 	/*
 	 * The production post-initialization validator rejects a descriptor
-	 * that is not a DRM render node. /dev/null is the GPU-free stand-in and
+	 * that is not a DRM render node. /dev/zero is the GPU-free stand-in and
 	 * must be rejected before any filter exists.
 	 */
 	char validate_err[256] = {0};
@@ -310,6 +599,47 @@ int main(void)
 		return 1;
 	}
 
+	/* Native SYS_fstat ABI agrees with libc fstat before confinement. */
+	check("native-fstat-regular-matches-libc",
+	      native_stat_matches_libc(STDIN_FILENO));
+	check("native-fstat-char-matches-libc",
+	      native_stat_matches_libc(drm_standin));
+	check("native-fstat-socket-matches-libc",
+	      native_stat_matches_libc(GVX_GPU_SOCKET_FD));
+	check("native-fstat-dir-matches-libc",
+	      native_stat_matches_libc(proc_fd_dir));
+
+	int drm_fds[1] = { drm_standin };
+	struct confine_fd_policy policy = {
+		.drm_fds = drm_fds,
+		.drm_fd_count = 1,
+		.control_fd = GVX_GPU_SOCKET_FD,
+		.proc_fd_dir = proc_fd_dir,
+	};
+
+	/*
+	 * Snapshot the intended retained roles and identities before TSYNC. The
+	 * test scaffolding descriptors are intentionally outside this snapshot;
+	 * production's pre-TSYNC scan rejects any unexpected descriptor first.
+	 */
+	struct confine_fd_snapshot expected;
+	char err[256] = {0};
+	if (confine_snapshot_fd_roles(&policy, drm_st.st_rdev, &expected,
+	                              err, sizeof(err)) != 0) {
+		printf("FATAL confine_snapshot_fd_roles: %s\n",
+		       err[0] != '\0' ? err : "unknown error");
+		return 1;
+	}
+	bool deleted_stdio_recorded = false;
+	for (size_t i = 0; i < expected.count; i++) {
+		if (expected.entries[i].fd == STDIN_FILENO &&
+		    expected.entries[i].role == CONFINE_FD_ROLE_STDIO &&
+		    expected.entries[i].identity.type == S_IFREG) {
+			deleted_stdio_recorded = true;
+		}
+	}
+	check("snapshot-records-deleted-stdin", deleted_stdio_recorded);
+
 	/* A pthread that already exists when the TSYNC filter is installed. */
 	struct pre_args pre = { go_pipe[0], res_pipe[1] };
 	pthread_t pre_tid;
@@ -324,14 +654,6 @@ int main(void)
 	 * prevalidated boundary, synchronizing every thread. drm_standin is the
 	 * sole authorized DRM node descriptor; fd 3 is the pinned serving socket.
 	 */
-	int drm_fds[1] = { drm_standin };
-	struct confine_fd_policy policy = {
-		.drm_fds = drm_fds,
-		.drm_fd_count = 1,
-		.control_fd = GVX_GPU_SOCKET_FD,
-		.proc_fd_dir = proc_fd_dir,
-	};
-	char err[256] = {0};
 	if (confine_install_fd_policy(&policy, err, sizeof(err)) != 0) {
 		printf("FATAL confine_install_fd_policy: %s\n",
 		       err[0] != '\0' ? err : "unknown error");
@@ -346,55 +668,6 @@ int main(void)
 	else
 		check_denied("tsync-existing-pthread-open-denied", tres.open_rc, tres.open_errno);
 	pthread_join(pre_tid, NULL);
-
-	/*
-	 * Production post-filter recheck with the stand-in fd and control
-	 * socket: re-enumeration through the pinned /proc/self/fd directory must
-	 * see no unexpected DRM/accel descriptor and retain the policy
-	 * identities. Passing it under the installed filter also covers the
-	 * getdents64 grant on the pinned descriptor number. Mismatched directory,
-	 * target, or control identities must fail closed.
-	 */
-	char recheck_err[256] = {0};
-	int recheck_rc = confine_recheck_fd_policy(&policy,
-	                                           drm_st.st_rdev,
-	                                           control_st.st_dev,
-	                                           control_st.st_ino,
-	                                           proc_st.st_dev,
-	                                           proc_st.st_ino,
-	                                           recheck_err, sizeof(recheck_err));
-	check("production-post-filter-recheck-standin", recheck_rc == 0);
-	recheck_err[0] = '\0';
-	recheck_rc = confine_recheck_fd_policy(&policy,
-	                                       drm_st.st_rdev,
-	                                       control_st.st_dev,
-	                                       control_st.st_ino,
-	                                       proc_st.st_dev,
-	                                       proc_st.st_ino + 1,
-	                                       recheck_err, sizeof(recheck_err));
-	check("production-post-filter-recheck-rejects-scan-dir-mismatch",
-	      recheck_rc != 0 && strstr(recheck_err, "changed identity") != NULL);
-	recheck_err[0] = '\0';
-	recheck_rc = confine_recheck_fd_policy(&policy,
-	                                       makedev(major(drm_st.st_rdev),
-	                                               minor(drm_st.st_rdev) + 1u),
-	                                       control_st.st_dev,
-	                                       control_st.st_ino,
-	                                       proc_st.st_dev,
-	                                       proc_st.st_ino,
-	                                       recheck_err, sizeof(recheck_err));
-	check("production-post-filter-recheck-rejects-mismatch",
-	      recheck_rc != 0 && strstr(recheck_err, "changed identity") != NULL);
-	recheck_err[0] = '\0';
-	recheck_rc = confine_recheck_fd_policy(&policy,
-	                                       drm_st.st_rdev,
-	                                       control_st.st_dev,
-	                                       control_st.st_ino + 1,
-	                                       proc_st.st_dev,
-	                                       proc_st.st_ino,
-	                                       recheck_err, sizeof(recheck_err));
-	check("production-post-filter-recheck-rejects-control-mismatch",
-	      recheck_rc != 0 && strstr(recheck_err, "changed identity") != NULL);
 
 	/*
 	 * The pinned /proc/self/fd descriptor allows getdents64. An unrelated
@@ -526,7 +799,7 @@ int main(void)
 
 	/* sendmsg on any other fd is rejected with EPERM. */
 	errno = 0;
-	ssize_t sent_other = sendmsg(peer_fd, &msg, 0);
+	ssize_t sent_other = sendmsg(normal_fd, &msg, 0);
 	check_denied("deny-sendmsg-noncontrol-fd", sent_other, errno);
 
 	/* --- design-1-2: exact DRM fd scoping and close pinning --- */
@@ -561,10 +834,132 @@ int main(void)
 	check("protected-fd-retained-after-denied-close",
 	      io_retained < 0 && errno == ENOTTY);
 
+	/*
+	 * Close every test scaffolding descriptor so only the intended roles
+	 * remain, then exercise the production post-TSYNC recheck with the
+	 * selected-device stand-in and control socket. Re-enumeration through
+	 * the pinned /proc/self/fd directory must see only permitted roles,
+	 * retain the policy identities, and match the pre-TSYNC snapshot.
+	 */
+	close(peer_fd);
+	close(other_dir);
+	close(go_pipe[0]); close(go_pipe[1]);
+	close(res_pipe[0]); close(res_pipe[1]);
+	close(new_pipe[0]); close(new_pipe[1]);
+
+	char recheck_err[256] = {0};
+	char unexpected_msg[128];
+	snprintf(unexpected_msg, sizeof(unexpected_msg),
+	         "unexpected retained descriptor %d", normal_fd);
+	int recheck_rc = confine_recheck_fd_policy(&policy,
+	                                           drm_st.st_rdev,
+	                                           control_st.st_dev,
+	                                           control_st.st_ino,
+	                                           proc_st.st_dev,
+	                                           proc_st.st_ino,
+	                                           &expected,
+	                                           recheck_err, sizeof(recheck_err));
+	check_recheck_rejects("production-post-filter-recheck-rejects-cloexec-nonstdio",
+	                      recheck_rc, recheck_err, unexpected_msg);
+
 	/* close() on an ordinary unprotected descriptor is allowed. */
 	errno = 0;
 	int close_normal = close(normal_fd);
 	check("allow-close-normal-fd", close_normal == 0);
+
+	snprintf(unexpected_msg, sizeof(unexpected_msg),
+	         "unexpected retained descriptor %d", inherited_fd);
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       drm_st.st_rdev,
+	                                       control_st.st_dev,
+	                                       control_st.st_ino,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino,
+	                                       &expected,
+	                                       recheck_err, sizeof(recheck_err));
+	check_recheck_rejects("production-post-filter-recheck-rejects-inherited-nonrole",
+	                      recheck_rc, recheck_err, unexpected_msg);
+	close(inherited_fd);
+
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       drm_st.st_rdev,
+	                                       control_st.st_dev,
+	                                       control_st.st_ino,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino,
+	                                       &expected,
+	                                       recheck_err, sizeof(recheck_err));
+	check_recheck_rejects("production-post-filter-recheck-rejects-extra-same-device",
+	                      recheck_rc, recheck_err, "descriptor set");
+	close(extra_drm);
+
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       drm_st.st_rdev,
+	                                       control_st.st_dev,
+	                                       control_st.st_ino,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino,
+	                                       &expected,
+	                                       recheck_err, sizeof(recheck_err));
+	check_recheck_ok("production-post-filter-recheck-standin", recheck_rc,
+	                 recheck_err);
+
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       drm_st.st_rdev,
+	                                       control_st.st_dev,
+	                                       control_st.st_ino,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino + 1,
+	                                       &expected,
+	                                       recheck_err, sizeof(recheck_err));
+	check_recheck_rejects("production-post-filter-recheck-rejects-scan-dir-mismatch",
+	                      recheck_rc, recheck_err, "changed identity");
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       makedev(major(drm_st.st_rdev),
+	                                               minor(drm_st.st_rdev) + 1u),
+	                                       control_st.st_dev,
+	                                       control_st.st_ino,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino,
+	                                       &expected,
+	                                       recheck_err, sizeof(recheck_err));
+	check_recheck_rejects("production-post-filter-recheck-rejects-mismatch",
+	                      recheck_rc, recheck_err, "changed identity");
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       drm_st.st_rdev,
+	                                       control_st.st_dev,
+	                                       control_st.st_ino + 1,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino,
+	                                       &expected,
+	                                       recheck_err, sizeof(recheck_err));
+	check_recheck_rejects("production-post-filter-recheck-rejects-control-mismatch",
+	                      recheck_rc, recheck_err, "changed identity");
+
+	/*
+	 * A standard stream closed after the snapshot must not silently
+	 * disappear: close(deleted stdin) is allowed, then recheck fails closed.
+	 */
+	errno = 0;
+	int close_stdin = close(STDIN_FILENO);
+	check("allow-close-deleted-standard-stream", close_stdin == 0);
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       drm_st.st_rdev,
+	                                       control_st.st_dev,
+	                                       control_st.st_ino,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino,
+	                                       &expected,
+	                                       recheck_err, sizeof(recheck_err));
+	check_recheck_rejects("production-post-filter-recheck-rejects-closed-stdio",
+	                      recheck_rc, recheck_err, "changed after confinement");
 
 	/*
 	 * The serving socket slot 3 is pinned: close(3) is denied so the number
@@ -574,14 +969,7 @@ int main(void)
 	int close_control = close(GVX_GPU_SOCKET_FD);
 	check_denied("deny-close-control-socket-pinned", close_control, errno);
 
-	close(go_pipe[0]); close(go_pipe[1]);
-	close(res_pipe[0]); close(res_pipe[1]);
-	close(new_pipe[0]); close(new_pipe[1]);
-	close(other_dir);
 	/* proc_fd_dir stays pinned until process exit. */
-	close(peer_fd);
-	close(GVX_GPU_SOCKET_FD);
-
 	printf("selftest: %s\n", g_failures ? "FAIL" : "PASS");
 	return g_failures ? 1 : 0;
 }
