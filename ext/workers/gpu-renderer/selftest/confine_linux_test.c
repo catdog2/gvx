@@ -26,8 +26,9 @@
  *
  * Runs unprivileged: confine_install_fd_policy() sets PR_SET_NO_NEW_PRIVS and
  * installs the real dynamic worker filter with TSYNC for an explicit
- * prevalidated fd set. Denied calls return EPERM/EACCES (not kill), so the test
- * continues. The inherited control socket is fixed at GVX_GPU_SOCKET_FD.
+ * prevalidated fd set that includes the pinned /proc/self/status metric file.
+ * Denied calls return EPERM/EACCES (not kill), so the test continues. The
+ * inherited control socket is fixed at GVX_GPU_SOCKET_FD.
  */
 
 #define _GNU_SOURCE
@@ -236,54 +237,63 @@ static void check_fd_roles(void)
 	const mode_t anon = 0600;
 
 	check("role-selected-device",
-	      confine_classify_role(8, chr, target, target, 3, 9) ==
+	      confine_classify_role(8, chr, target, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_SELECTED_NODE);
 	check("role-control-socket",
-	      confine_classify_role(3, sock, 0, target, 3, 9) ==
+	      confine_classify_role(3, sock, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_CONTROL);
 	check("role-control-requires-socket",
-	      confine_classify_role(3, reg, 0, target, 3, 9) ==
+	      confine_classify_role(3, reg, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-proc-scan-dir",
-	      confine_classify_role(9, dir, 0, target, 3, 9) ==
+	      confine_classify_role(9, dir, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_PROC_SCAN);
 	check("role-proc-scan-requires-dir",
-	      confine_classify_role(9, reg, 0, target, 3, 9) ==
+	      confine_classify_role(9, reg, 0, target, 3, 9, 11) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-proc-status-regular",
+	      confine_classify_role(11, reg, 0, target, 3, 9, 11) ==
+	          CONFINE_FD_ROLE_PROC_STATUS);
+	check("role-proc-status-requires-regular",
+	      confine_classify_role(11, dir, 0, target, 3, 9, 11) ==
+	          CONFINE_FD_ROLE_UNEXPECTED);
+	check("role-proc-status-exact-fd",
+	      confine_classify_role(8, reg, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 
 	/* Caller-supplied standard streams on fds 0 to 2. */
 	check("role-stdio-regular",
-	      confine_classify_role(1, reg, 0, target, 3, 9) ==
+	      confine_classify_role(1, reg, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_STDIO);
 	check("role-stdio-fifo-anon-pipe",
-	      confine_classify_role(0, fifo, 0, target, 3, 9) ==
+	      confine_classify_role(0, fifo, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_STDIO);
 	check("role-stdio-dev-null",
-	      confine_classify_role(2, chr, null_rdev, target, 3, 9) ==
+	      confine_classify_role(2, chr, null_rdev, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_STDIO);
 	check("role-stdio-tty-pts",
-	      confine_classify_role(0, chr, tty_pts, target, 3, 9) ==
+	      confine_classify_role(0, chr, tty_pts, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_STDIO);
 	check("role-stdio-tty-console",
-	      confine_classify_role(1, chr, tty_console, target, 3, 9) ==
+	      confine_classify_role(1, chr, tty_console, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_STDIO);
 	check("role-stdio-tty-alt",
-	      confine_classify_role(2, chr, tty_alt, target, 3, 9) ==
+	      confine_classify_role(2, chr, tty_alt, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_STDIO);
 	check("role-stdio-rejects-other-char",
-	      confine_classify_role(1, chr, other_chr, target, 3, 9) ==
+	      confine_classify_role(1, chr, other_chr, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-stdio-rejects-socket",
-	      confine_classify_role(1, sock, 0, target, 3, 9) ==
+	      confine_classify_role(1, sock, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-stdio-rejects-dir",
-	      confine_classify_role(1, dir, 0, target, 3, 9) ==
+	      confine_classify_role(1, dir, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-stdio-rejects-block",
-	      confine_classify_role(1, blk, 0, target, 3, 9) ==
+	      confine_classify_role(1, blk, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-stdio-rejects-anon-inode",
-	      confine_classify_role(1, anon, 0, target, 3, 9) ==
+	      confine_classify_role(1, anon, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 
 	/*
@@ -293,40 +303,40 @@ static void check_fd_roles(void)
 	 * anonymous inodes.
 	 */
 	check("role-reject-nonstdio-regular",
-	      confine_classify_role(8, reg, 0, target, 3, 9) ==
+	      confine_classify_role(8, reg, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-nonstdio-fifo",
-	      confine_classify_role(8, fifo, 0, target, 3, 9) ==
+	      confine_classify_role(8, fifo, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-nonstdio-dev-null",
-	      confine_classify_role(8, chr, null_rdev, target, 3, 9) ==
+	      confine_classify_role(8, chr, null_rdev, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-nonstdio-tty",
-	      confine_classify_role(8, chr, tty_pts, target, 3, 9) ==
+	      confine_classify_role(8, chr, tty_pts, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-nonstdio-anon-inode",
-	      confine_classify_role(8, anon, 0, target, 3, 9) ==
+	      confine_classify_role(8, anon, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-nonstdio-socket",
-	      confine_classify_role(8, sock, 0, target, 3, 9) ==
+	      confine_classify_role(8, sock, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-nonstdio-dir",
-	      confine_classify_role(8, dir, 0, target, 3, 9) ==
+	      confine_classify_role(8, dir, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-nonstdio-block",
-	      confine_classify_role(8, blk, 0, target, 3, 9) ==
+	      confine_classify_role(8, blk, 0, target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-primary-card",
-	      confine_classify_role(8, chr, makedev(226, 0), target, 3, 9) ==
+	      confine_classify_role(8, chr, makedev(226, 0), target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-control-node",
-	      confine_classify_role(8, chr, makedev(226, 64), target, 3, 9) ==
+	      confine_classify_role(8, chr, makedev(226, 64), target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-other-render-node",
-	      confine_classify_role(8, chr, makedev(226, 129), target, 3, 9) ==
+	      confine_classify_role(8, chr, makedev(226, 129), target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 	check("role-reject-accel-node",
-	      confine_classify_role(8, chr, makedev(261, 0), target, 3, 9) ==
+	      confine_classify_role(8, chr, makedev(261, 0), target, 3, 9, 11) ==
 	          CONFINE_FD_ROLE_UNEXPECTED);
 }
 
@@ -345,9 +355,12 @@ static void check_fd_snapshot_equality(void)
 	struct confine_fd_identity control_sock = {
 		.dev = 8, .ino = 102, .type = S_IFSOCK, .rdev = 0,
 	};
+	struct confine_fd_identity proc_status_reg = {
+		.dev = 9, .ino = 103, .type = S_IFREG, .rdev = 0,
+	};
 	struct confine_fd_snapshot base;
 	memset(&base, 0, sizeof(base));
-	base.count = 3;
+	base.count = 4;
 	base.entries[0] = (struct confine_retained_fd){
 		.fd = STDIN_FILENO,
 		.role = CONFINE_FD_ROLE_STDIO,
@@ -363,6 +376,11 @@ static void check_fd_snapshot_equality(void)
 		.role = CONFINE_FD_ROLE_CONTROL,
 		.identity = control_sock,
 	};
+	base.entries[3] = (struct confine_retained_fd){
+		.fd = 10,
+		.role = CONFINE_FD_ROLE_PROC_STATUS,
+		.identity = proc_status_reg,
+	};
 
 	struct confine_fd_snapshot actual = base;
 	check("snapshot-equal-same-roles-identities",
@@ -372,7 +390,8 @@ static void check_fd_snapshot_equality(void)
 	struct confine_fd_snapshot closed_a = base;
 	closed_a.entries[0] = closed_a.entries[1];
 	closed_a.entries[1] = closed_a.entries[2];
-	closed_a.count = 2;
+	closed_a.entries[2] = closed_a.entries[3];
+	closed_a.count = 3;
 	struct confine_fd_snapshot closed_b = closed_a;
 	check("snapshot-equal-closed-standard-stream-absent",
 	      confine_fd_snapshots_equal(&closed_a, &closed_b));
@@ -383,10 +402,21 @@ static void check_fd_snapshot_equality(void)
 	      !confine_fd_snapshots_equal(&closed_a, &actual));
 
 	actual = base;
-	actual.count = 2;
+	actual.count = 3;
 	actual.entries[0] = base.entries[1];
 	actual.entries[1] = base.entries[2];
+	actual.entries[2] = base.entries[3];
 	check("snapshot-rejects-missing-standard-stream",
+	      !confine_fd_snapshots_equal(&base, &actual));
+
+	actual = base;
+	actual.entries[3].identity.ino++;
+	check("snapshot-rejects-proc-status-identity-change",
+	      !confine_fd_snapshots_equal(&base, &actual));
+
+	actual = base;
+	actual.entries[3].role = CONFINE_FD_ROLE_CONTROL;
+	check("snapshot-rejects-proc-status-role-change",
 	      !confine_fd_snapshots_equal(&base, &actual));
 
 	actual = base;
@@ -404,7 +434,7 @@ static void check_fd_snapshot_equality(void)
 		.fd = 8,
 		.role = CONFINE_FD_ROLE_SELECTED_NODE,
 		.identity = {
-			.dev = 9, .ino = 103, .type = S_IFCHR,
+			.dev = 9, .ino = 104, .type = S_IFCHR,
 			.rdev = makedev(226, 128),
 		},
 	};
@@ -589,13 +619,16 @@ int main(void)
 	 */
 	int proc_fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	int other_dir = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (proc_fd_dir < 0 || other_dir < 0) {
-		printf("FATAL open directory: %s\n", strerror(errno));
+	int proc_status_fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+	if (proc_fd_dir < 0 || other_dir < 0 || proc_status_fd < 0) {
+		printf("FATAL open proc descriptor: %s\n", strerror(errno));
 		return 1;
 	}
-	struct stat proc_st;
-	if (fstat(proc_fd_dir, &proc_st) != 0) {
-		printf("FATAL fstat /proc/self/fd: %s\n", strerror(errno));
+	struct stat proc_st, proc_status_st;
+	if (fstat(proc_fd_dir, &proc_st) != 0 ||
+	    fstat(proc_status_fd, &proc_status_st) != 0 ||
+	    !S_ISREG(proc_status_st.st_mode)) {
+		printf("FATAL fstat proc descriptor: %s\n", strerror(errno));
 		return 1;
 	}
 
@@ -608,6 +641,8 @@ int main(void)
 	      native_stat_matches_libc(GVX_GPU_SOCKET_FD));
 	check("native-fstat-dir-matches-libc",
 	      native_stat_matches_libc(proc_fd_dir));
+	check("native-fstat-proc-status-matches-libc",
+	      native_stat_matches_libc(proc_status_fd));
 
 	int drm_fds[1] = { drm_standin };
 	struct confine_fd_policy policy = {
@@ -615,6 +650,7 @@ int main(void)
 		.drm_fd_count = 1,
 		.control_fd = GVX_GPU_SOCKET_FD,
 		.proc_fd_dir = proc_fd_dir,
+		.proc_status_fd = proc_status_fd,
 	};
 
 	/*
@@ -631,14 +667,21 @@ int main(void)
 		return 1;
 	}
 	bool deleted_stdio_recorded = false;
+	bool proc_status_recorded = false;
 	for (size_t i = 0; i < expected.count; i++) {
 		if (expected.entries[i].fd == STDIN_FILENO &&
 		    expected.entries[i].role == CONFINE_FD_ROLE_STDIO &&
 		    expected.entries[i].identity.type == S_IFREG) {
 			deleted_stdio_recorded = true;
 		}
+		if (expected.entries[i].fd == proc_status_fd &&
+		    expected.entries[i].role == CONFINE_FD_ROLE_PROC_STATUS &&
+		    expected.entries[i].identity.type == S_IFREG) {
+			proc_status_recorded = true;
+		}
 	}
 	check("snapshot-records-deleted-stdin", deleted_stdio_recorded);
+	check("snapshot-records-proc-status", proc_status_recorded);
 
 	/* A pthread that already exists when the TSYNC filter is installed. */
 	struct pre_args pre = { go_pipe[0], res_pipe[1] };
@@ -714,6 +757,31 @@ int main(void)
 		                           sizeof(dirbuf));
 		check("pinned-scan-dir-retained-after-denied-close", gd_retained > 0);
 	}
+
+	/*
+	 * The pinned /proc/self/status descriptor remains readable through the
+	 * existing read and lseek rules, and its slot is pinned like the scan
+	 * directory.
+	 */
+	char statusbuf[4096];
+	errno = 0;
+	ssize_t status_n = -1;
+	if (lseek(proc_status_fd, 0, SEEK_SET) >= 0) {
+		status_n = read(proc_status_fd, statusbuf, sizeof(statusbuf) - 1);
+	}
+	if (status_n > 0) {
+		statusbuf[status_n] = '\0';
+	}
+	check("allow-read-pinned-proc-status",
+	      status_n > 0 && strstr(statusbuf, "VmHWM:") != NULL);
+
+	errno = 0;
+	int close_status = close(proc_status_fd);
+	check_denied("deny-close-proc-status-pinned", close_status, errno);
+
+	errno = 0;
+	int replace_status = dup2(other_dir, proc_status_fd);
+	check_denied("deny-replace-proc-status-pinned", replace_status, errno);
 
 	/* Host open() and socket() are denied from the confined main thread. */
 	errno = 0;
@@ -894,6 +962,26 @@ int main(void)
 	check_recheck_rejects("production-post-filter-recheck-rejects-extra-same-device",
 	                      recheck_rc, recheck_err, "descriptor set");
 	close(extra_drm);
+
+	int status_alias = fcntl(proc_status_fd, F_DUPFD_CLOEXEC, 64);
+	snprintf(unexpected_msg, sizeof(unexpected_msg),
+	         "unexpected retained descriptor %d", status_alias);
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       drm_st.st_rdev,
+	                                       control_st.st_dev,
+	                                       control_st.st_ino,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino,
+	                                       &expected,
+	                                       recheck_err, sizeof(recheck_err));
+	if (status_alias < 0) {
+		check("production-post-filter-recheck-rejects-proc-status-alias", false);
+	} else {
+		check_recheck_rejects("production-post-filter-recheck-rejects-proc-status-alias",
+		                      recheck_rc, recheck_err, unexpected_msg);
+		close(status_alias);
+	}
 
 	recheck_err[0] = '\0';
 	recheck_rc = confine_recheck_fd_policy(&policy,

@@ -158,4 +158,20 @@ else
     install: false)
 
   test('confine-linux-seccomp', confine_test_exe, timeout: 60)
+
+  # GPU-free watchdog test for the pinned /proc/self/status VmHWM metric.
+  # It links only the watchdog and threads; virglrenderer contributes only
+  # header include paths through renderer.h.
+  virgl_headers_dep = virgl.get_variable('libvirglrenderer_dep').partial_dependency(
+    compile_args: true,
+    includes: true,
+  )
+  watchdog_test_exe = executable('watchdog_linux_test',
+    ['selftest/watchdog_linux_test.c', 'src/watchdog_linux.c'],
+    include_directories: include_directories('.', is_system: false),
+    c_args: warning_args,
+    dependencies: [threads_dep, virgl_headers_dep],
+    install: false)
+
+  test('watchdog-linux-memory', watchdog_test_exe, timeout: 60)
 endif

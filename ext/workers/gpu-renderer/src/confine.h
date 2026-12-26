@@ -44,8 +44,14 @@ int confine_fstat(int fd, struct stat *st);
 #error "gvx-gpu-renderer Linux worker requires glibc; other libcs are unsupported"
 #endif
 
-/* Installs confinement after EGL initialization. Pass -1 for no serving socket. */
-int confine_apply(int render_fd, int control_fd, char *err, size_t err_len);
+/*
+ * Installs confinement after EGL initialization and pins the /proc/self/status
+ * memory metric descriptor. Pass -1 for no serving socket. On success,
+ * proc_status_fd_out receives the retained status descriptor for the watchdog;
+ * it may be NULL when the caller does not need it.
+ */
+int confine_apply(int render_fd, int control_fd, int *proc_status_fd_out,
+                  char *err, size_t err_len);
 
 /*
  * Reads the selected render node descriptor and rejects startup when any
@@ -78,22 +84,26 @@ enum confine_fd_class confine_classify_fd(mode_t mode, dev_t rdev,
  * stdio covers only fds 0 to 2 with caller-supplied regular or FIFO streams,
  * /dev/null, or a conventional tty character device. control is the exact
  * inherited serving socket; proc scan is the exact pre-opened /proc/self/fd
- * directory. selected node is any character device to the selected render
- * node. Everything else is unexpected and fails closed; there is no generic
- * close-on-exec helper role, so arbitrary retained files, devices, and
- * anonymous descriptors are rejected regardless of descriptor flags.
+ * directory; proc status is the exact pre-opened /proc/self/status regular
+ * file used for the memory metric. selected node is any character device to
+ * the selected render node. Everything else is unexpected and fails closed;
+ * there is no generic close-on-exec helper role, so arbitrary retained files,
+ * devices, and anonymous descriptors are rejected regardless of descriptor
+ * flags.
  */
 enum confine_fd_role {
 	CONFINE_FD_ROLE_UNEXPECTED = 0,
 	CONFINE_FD_ROLE_STDIO,
 	CONFINE_FD_ROLE_CONTROL,
 	CONFINE_FD_ROLE_PROC_SCAN,
+	CONFINE_FD_ROLE_PROC_STATUS,
 	CONFINE_FD_ROLE_SELECTED_NODE,
 };
 
 enum confine_fd_role confine_classify_role(int fd, mode_t mode, dev_t rdev,
                                            dev_t target_rdev,
-                                           int control_fd, int proc_fd_dir);
+                                           int control_fd, int proc_fd_dir,
+                                           int proc_status_fd);
 
 /*
  * Disables core dumps and dumpability for the worker. Factored so the
@@ -110,16 +120,21 @@ int confine_disable_dumps(char *err, size_t err_len);
  * on it is denied so the slot cannot be freed and reused while the grant is
  * active. proc_fd_dir is the pre-opened /proc/self/fd directory descriptor:
  * getdents64 is allowed only on that exact number, and close on it is denied
- * so the slot stays pinned while the grant is active. Production confine_apply
- * enumerates the selected render node's descriptors, pins the directory, and
- * retains it until worker exit; the GPU-free selftest calls this directly with
- * prevalidated stand-in fds. Returns 0 or -1 with a message in err.
+ * so the slot stays pinned while the grant is active. proc_status_fd is the
+ * pre-opened /proc/self/status regular file: read and lseek already serve
+ * retained descriptors, and close on that exact number is denied so the
+ * memory metric descriptor stays pinned without adding a path or open grant.
+ * Production confine_apply enumerates the selected render node's descriptors,
+ * pins the directory and status file, and retains both until worker exit; the
+ * GPU-free selftest calls this directly with prevalidated stand-in fds.
+ * Returns 0 or -1 with a message in err.
  */
 struct confine_fd_policy {
 	const int *drm_fds;
 	size_t drm_fd_count;
 	int control_fd;
 	int proc_fd_dir;
+	int proc_status_fd;
 };
 
 int confine_install_fd_policy(const struct confine_fd_policy *policy,
@@ -128,10 +143,11 @@ int confine_install_fd_policy(const struct confine_fd_policy *policy,
 /*
  * Bounded snapshot of every descriptor role intended to survive confinement.
  * The maximum covers the selected render-node descriptors plus the three
- * standard streams, the serving socket, and the pinned scan directory.
+ * standard streams, the serving socket, the pinned scan directory, and the
+ * pinned memory status file.
  */
 #define CONFINE_MAX_DRM_FDS 64u
-#define CONFINE_MAX_RETAINED_FDS (CONFINE_MAX_DRM_FDS + 5u)
+#define CONFINE_MAX_RETAINED_FDS (CONFINE_MAX_DRM_FDS + 6u)
 
 struct confine_fd_identity {
 	dev_t dev;
@@ -172,9 +188,10 @@ bool confine_fd_snapshots_equal(const struct confine_fd_snapshot *expected,
 /*
  * Production post-TSYNC recheck for the installed fd policy. Verifies that
  * the pinned /proc/self/fd directory still has the expected directory identity
- * (proc_dir_dev and proc_dir_ino), that every granted descriptor and the
- * control socket still have their expected identity, that a fresh scan
- * through the pinned directory finds only permitted descriptor roles, and
+ * (proc_dir_dev and proc_dir_ino), that every granted descriptor, the control
+ * socket, and the pinned memory status file still have their expected
+ * identity, that a fresh scan through the pinned directory finds only
+ * permitted descriptor roles, and
  * that every retained role and identity exactly matches the pre-TSYNC
  * snapshot. A closed standard stream must remain absent, and an extra role,
  * missing role, or changed identity fails closed. The retained selected-node

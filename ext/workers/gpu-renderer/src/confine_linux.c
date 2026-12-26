@@ -194,16 +194,18 @@ static bool confine_rdev_is_conventional_stdio_char(dev_t rdev)
 /*
  * Assigns one explicit role to an open descriptor at the serving boundary.
  * stdio covers only fds 0 to 2 with caller-supplied regular or FIFO streams,
- * /dev/null, or a conventional tty character device. control and proc scan
- * match exact pinned descriptor numbers and types. Selected-device covers any
- * character device to the selected render node, including duplicates and
- * reopens. Everything else is unexpected, regardless of close-on-exec flags:
- * arbitrary retained files, devices, anonymous inodes, sockets, directories,
- * block devices, and other DRM or accel devices all fail closed.
+ * /dev/null, or a conventional tty character device. control, proc scan, and
+ * proc status match exact pinned descriptor numbers and types. Selected-device
+ * covers any character device to the selected render node, including
+ * duplicates and reopens. Everything else is unexpected, regardless of
+ * close-on-exec flags: arbitrary retained files, devices, anonymous inodes,
+ * sockets, directories, block devices, and other DRM or accel devices all fail
+ * closed.
  */
 enum confine_fd_role confine_classify_role(int fd, mode_t mode, dev_t rdev,
                                            dev_t target_rdev,
-                                           int control_fd, int proc_fd_dir)
+                                           int control_fd, int proc_fd_dir,
+                                           int proc_status_fd)
 {
 	if (fd < 0) {
 		return CONFINE_FD_ROLE_UNEXPECTED;
@@ -214,6 +216,10 @@ enum confine_fd_role confine_classify_role(int fd, mode_t mode, dev_t rdev,
 	}
 	if (proc_fd_dir >= 0 && fd == proc_fd_dir) {
 		return S_ISDIR(mode) ? CONFINE_FD_ROLE_PROC_SCAN
+		                     : CONFINE_FD_ROLE_UNEXPECTED;
+	}
+	if (proc_status_fd >= 0 && fd == proc_status_fd) {
+		return S_ISREG(mode) ? CONFINE_FD_ROLE_PROC_STATUS
 		                     : CONFINE_FD_ROLE_UNEXPECTED;
 	}
 	if (S_ISCHR(mode) && rdev == target_rdev) {
@@ -339,6 +345,7 @@ struct confine_linux_dirent64 {
  */
 static int confine_scan_dir_fds(int dir_fd, dev_t target_rdev,
                                 bool enforce_roles, int control_fd,
+                                int proc_status_fd,
                                 struct confine_fd_snapshot *roles,
                                 int *fds, size_t cap, size_t *out_count,
                                 char *err, size_t err_len)
@@ -430,7 +437,7 @@ static int confine_scan_dir_fds(int dir_fd, dev_t target_rdev,
 			if (enforce_roles) {
 				enum confine_fd_role role = confine_classify_role(
 				    fd, st.st_mode, st.st_rdev, target_rdev,
-				    control_fd, dir_fd);
+				    control_fd, dir_fd, proc_status_fd);
 				if (role == CONFINE_FD_ROLE_UNEXPECTED) {
 					if (S_ISCHR(st.st_mode) &&
 					    confine_rdev_is_drm(st.st_rdev)) {
@@ -516,7 +523,7 @@ int confine_validate_render_node_fds(int render_fd, char *err, size_t err_len)
 	}
 	int drm_fds[CONFINE_MAX_DRM_FDS];
 	size_t drm_count = 0;
-	int rc = confine_scan_dir_fds(dir_fd, selected.st_rdev, false, -1,
+	int rc = confine_scan_dir_fds(dir_fd, selected.st_rdev, false, -1, -1,
 	                              NULL, drm_fds, CONFINE_MAX_DRM_FDS,
 	                              &drm_count, err, err_len);
 	int close_err = errno;
@@ -561,9 +568,10 @@ static int confine_validate_policy(const struct confine_fd_policy *policy,
 	size_t ndrm = policy->drm_fd_count;
 	int ctl = policy->control_fd;
 	int proc_dir = policy->proc_fd_dir;
+	int proc_status = policy->proc_status_fd;
 
 	if ((ndrm > 0 && drm == NULL) || ndrm > CONFINE_MAX_DRM_FDS ||
-	    ctl < -1 || proc_dir < 0) {
+	    ctl < -1 || proc_dir < 0 || proc_status < 0) {
 		snprintf(err, err_len, "invalid fd policy");
 		return -1;
 	}
@@ -572,7 +580,8 @@ static int confine_validate_policy(const struct confine_fd_policy *policy,
 			snprintf(err, err_len, "invalid protected fd %d", drm[i]);
 			return -1;
 		}
-		if (drm[i] == proc_dir || (ctl >= 0 && drm[i] == ctl)) {
+		if (drm[i] == proc_dir || drm[i] == proc_status ||
+		    (ctl >= 0 && drm[i] == ctl)) {
 			snprintf(err, err_len, "duplicate protected fd %d", drm[i]);
 			return -1;
 		}
@@ -583,8 +592,12 @@ static int confine_validate_policy(const struct confine_fd_policy *policy,
 			}
 		}
 	}
-	if (ctl >= 0 && ctl == proc_dir) {
+	if (ctl >= 0 && (ctl == proc_dir || ctl == proc_status)) {
 		snprintf(err, err_len, "duplicate protected fd %d", ctl);
+		return -1;
+	}
+	if (proc_dir == proc_status) {
+		snprintf(err, err_len, "duplicate protected fd %d", proc_dir);
 		return -1;
 	}
 	return 0;
@@ -627,7 +640,8 @@ int confine_snapshot_fd_roles(const struct confine_fd_policy *policy,
 		}
 		enum confine_fd_role role = confine_classify_role(
 		    fd, st.st_mode, st.st_rdev, target_rdev,
-		    policy->control_fd, policy->proc_fd_dir);
+		    policy->control_fd, policy->proc_fd_dir,
+		    policy->proc_status_fd);
 		if (role == CONFINE_FD_ROLE_UNEXPECTED) {
 			snprintf(err, err_len,
 			         "unexpected standard stream descriptor %d (type 0%o, device %u:%u)",
@@ -654,7 +668,8 @@ int confine_snapshot_fd_roles(const struct confine_fd_policy *policy,
 		}
 		enum confine_fd_role role = confine_classify_role(
 		    fd, st.st_mode, st.st_rdev, target_rdev,
-		    policy->control_fd, policy->proc_fd_dir);
+		    policy->control_fd, policy->proc_fd_dir,
+		    policy->proc_status_fd);
 		if (role != CONFINE_FD_ROLE_CONTROL) {
 			snprintf(err, err_len,
 			         "serving socket descriptor %d is unavailable", fd);
@@ -676,10 +691,35 @@ int confine_snapshot_fd_roles(const struct confine_fd_policy *policy,
 		}
 		enum confine_fd_role role = confine_classify_role(
 		    fd, st.st_mode, st.st_rdev, target_rdev,
-		    policy->control_fd, policy->proc_fd_dir);
+		    policy->control_fd, policy->proc_fd_dir,
+		    policy->proc_status_fd);
 		if (role != CONFINE_FD_ROLE_PROC_SCAN) {
 			snprintf(err, err_len,
 			         "proc fd directory descriptor %d is not a directory",
+			         fd);
+			return -1;
+		}
+		if (confine_snapshot_add(out, fd, role, &st, err, err_len) != 0) {
+			return -1;
+		}
+	}
+
+	{
+		struct stat st;
+		int fd = policy->proc_status_fd;
+		if (confine_fstat(fd, &st) != 0) {
+			snprintf(err, err_len,
+			         "proc status descriptor %d is unavailable: %s",
+			         fd, strerror(errno));
+			return -1;
+		}
+		enum confine_fd_role role = confine_classify_role(
+		    fd, st.st_mode, st.st_rdev, target_rdev,
+		    policy->control_fd, policy->proc_fd_dir,
+		    policy->proc_status_fd);
+		if (role != CONFINE_FD_ROLE_PROC_STATUS) {
+			snprintf(err, err_len,
+			         "proc status descriptor %d is not a regular file",
 			         fd);
 			return -1;
 		}
@@ -699,7 +739,8 @@ int confine_snapshot_fd_roles(const struct confine_fd_policy *policy,
 		}
 		enum confine_fd_role role = confine_classify_role(
 		    fd, st.st_mode, st.st_rdev, target_rdev,
-		    policy->control_fd, policy->proc_fd_dir);
+		    policy->control_fd, policy->proc_fd_dir,
+		    policy->proc_status_fd);
 		if (role != CONFINE_FD_ROLE_SELECTED_NODE) {
 			snprintf(err, err_len,
 			         "render node descriptor %d is not the selected node",
@@ -756,12 +797,13 @@ static void bpf_allow_sys(struct bpf_buf *b, int nr)
  *
  * The filter is a strict allowlist whose terminal action is EPERM. DRM-class
  * ioctls reach the kernel only on the enumerated node fds. close is denied on
- * those fds, the pinned serving socket, and the pinned /proc/self/fd directory,
- * while close of any other fd is allowed. getdents64 is allowed only on the
- * pinned directory descriptor number. dup2, dup3, close_range, and plain dup
+ * those fds, the pinned serving socket, the pinned /proc/self/fd directory,
+ * and the pinned /proc/self/status file, while close of any other fd is
+ * allowed. getdents64 is allowed only on the pinned directory descriptor
+ * number. dup2, dup3, close_range, and plain dup
  * have no allow rule and stay on the default EPERM path; fcntl F_DUPFD may
- * create a new descriptor number, but that number is absent from the fixed DRM
- * and directory sets and gains no grant.
+ * create a new descriptor number, but that number is absent from the fixed
+ * DRM, directory, and status sets and gains no grant.
  */
 int confine_install_fd_policy(const struct confine_fd_policy *policy,
                               char *err, size_t err_len)
@@ -774,6 +816,7 @@ int confine_install_fd_policy(const struct confine_fd_policy *policy,
 	size_t ndrm = policy->drm_fd_count;
 	int ctl = policy->control_fd;
 	int proc_dir = policy->proc_fd_dir;
+	int proc_status = policy->proc_status_fd;
 
 	/* Unprivileged seccomp requires NO_NEW_PRIVS; idempotent in production. */
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) {
@@ -842,13 +885,14 @@ int confine_install_fd_policy(const struct confine_fd_policy *policy,
 	bpf_allow_sys(&b, SYS_exit_group);
 
 	/*
-	 * close: deny on the protected DRM slots, the pinned serving socket, and
-	 * the pinned /proc/self/fd directory, allow on every other descriptor.
-	 * Denying close on the protected numbers keeps them assigned to their
-	 * authorized file descriptions for the filter lifetime, so a slot can
-	 * never be closed and reused under a standing grant.
+	 * close: deny on the protected DRM slots, the pinned serving socket, the
+	 * pinned /proc/self/fd directory, and the pinned /proc/self/status file,
+	 * allow on every other descriptor. Denying close on the protected numbers
+	 * keeps them assigned to their authorized file descriptions for the
+	 * filter lifetime, so a slot can never be closed and reused under a
+	 * standing grant.
 	 */
-	size_t nprotected = ndrm + (ctl >= 0 ? 1u : 0u) + 1u;
+	size_t nprotected = ndrm + (ctl >= 0 ? 1u : 0u) + 2u;
 	size_t close_body = 1u + 2u * nprotected + 1u; /* LOAD fd, P*(EQ,ERR), ALLOW */
 	if (close_body > 255u) {
 		snprintf(err, err_len, "close filter body too large: %zu", close_body);
@@ -865,6 +909,8 @@ int confine_install_fd_policy(const struct confine_fd_policy *policy,
 		bpf_stmt(&b, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 	}
 	bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)proc_dir, 0, 1);
+	bpf_stmt(&b, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+	bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)proc_status, 0, 1);
 	bpf_stmt(&b, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 	bpf_stmt(&b, BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 
@@ -1067,9 +1113,9 @@ int confine_recheck_fd_policy(const struct confine_fd_policy *policy,
 	struct confine_fd_snapshot actual;
 	memset(&actual, 0, sizeof(actual));
 	if (confine_scan_dir_fds(policy->proc_fd_dir, target_rdev, true,
-	                         policy->control_fd, &actual, retained_fds,
-	                         CONFINE_MAX_DRM_FDS, &retained_count,
-	                         err, err_len) != 0) {
+	                         policy->control_fd, policy->proc_status_fd,
+	                         &actual, retained_fds, CONFINE_MAX_DRM_FDS,
+	                         &retained_count, err, err_len) != 0) {
 		return -1;
 	}
 	if (!confine_fd_sets_equal(retained_fds, retained_count,
@@ -1113,11 +1159,15 @@ int confine_recheck_fd_policy(const struct confine_fd_policy *policy,
  * DRM/accel devices, enumerates every descriptor to the selected node,
  * installs the dynamic allowlist, and rechecks the retained roles and exact
  * selected descriptor set under the filter. The pinned /proc/self/fd
- * directory stays open until worker exit. A failure exits the renderer rather
- * than serving unconfined.
+ * directory and /proc/self/status file stay open until worker exit. A failure
+ * exits the renderer rather than serving unconfined.
  */
-int confine_apply(int drm_fd, int control_fd, char *err, size_t err_len)
+int confine_apply(int drm_fd, int control_fd, int *proc_status_fd_out,
+                  char *err, size_t err_len)
 {
+	if (proc_status_fd_out != NULL) {
+		*proc_status_fd_out = -1;
+	}
 	if (confine_disable_dumps(err, err_len) != 0) {
 		return -1;
 	}
@@ -1163,11 +1213,39 @@ int confine_apply(int drm_fd, int control_fd, char *err, size_t err_len)
 		return -1;
 	}
 
+	/*
+	 * Open /proc/self/status before installing the filter and pin it for the
+	 * memory watchdog. VmHWM resets on exec, so it measures the worker image
+	 * rather than the launcher's pre-exec peak.
+	 */
+	int proc_status_fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+	if (proc_status_fd < 0) {
+		snprintf(err, err_len, "open(/proc/self/status): %s", strerror(errno));
+		(void)close(proc_fd_dir);
+		return -1;
+	}
+	struct stat proc_status;
+	if (confine_fstat(proc_status_fd, &proc_status) != 0) {
+		snprintf(err, err_len, "fstat(/proc/self/status): %s",
+		         strerror(errno));
+		(void)close(proc_status_fd);
+		(void)close(proc_fd_dir);
+		return -1;
+	}
+	if (!S_ISREG(proc_status.st_mode)) {
+		snprintf(err, err_len, "open(/proc/self/status) is not a regular file");
+		(void)close(proc_status_fd);
+		(void)close(proc_fd_dir);
+		return -1;
+	}
+
 	int drm_fds[CONFINE_MAX_DRM_FDS];
 	size_t drm_count = 0;
 	if (confine_scan_dir_fds(proc_fd_dir, target_rdev, true, control_fd,
-	                         NULL, drm_fds, CONFINE_MAX_DRM_FDS, &drm_count,
+	                         proc_status_fd, NULL, drm_fds,
+	                         CONFINE_MAX_DRM_FDS, &drm_count,
 	                         err, err_len) != 0) {
+		(void)close(proc_status_fd);
 		(void)close(proc_fd_dir);
 		return -1;
 	}
@@ -1175,6 +1253,7 @@ int confine_apply(int drm_fd, int control_fd, char *err, size_t err_len)
 		snprintf(err, err_len,
 		         "no open descriptors match selected render node rdev %llu",
 		         (unsigned long long)target_rdev);
+		(void)close(proc_status_fd);
 		(void)close(proc_fd_dir);
 		return -1;
 	}
@@ -1184,25 +1263,34 @@ int confine_apply(int drm_fd, int control_fd, char *err, size_t err_len)
 		.drm_fd_count = drm_count,
 		.control_fd = control_fd,
 		.proc_fd_dir = proc_fd_dir,
+		.proc_status_fd = proc_status_fd,
 	};
 	struct confine_fd_snapshot expected;
 	if (confine_snapshot_fd_roles(&policy, target_rdev, &expected,
 	                              err, err_len) != 0) {
+		(void)close(proc_status_fd);
 		(void)close(proc_fd_dir);
 		return -1;
 	}
 	if (confine_install_fd_policy(&policy, err, err_len) != 0) {
+		(void)close(proc_status_fd);
 		(void)close(proc_fd_dir);
 		return -1;
 	}
 
 	/*
-	 * Retain proc_fd_dir until worker exit. The installed filter denies
-	 * close on its slot, so the directory remains pinned while the worker
-	 * serves guest requests.
+	 * Retain proc_fd_dir and proc_status_fd until worker exit. The installed
+	 * filter denies close on both slots, so the directory and memory metric
+	 * file remain pinned while the worker serves guest requests.
 	 */
-	return confine_recheck_fd_policy(&policy, target_rdev,
-	                                 control.st_dev, control.st_ino,
-	                                 proc_dir.st_dev, proc_dir.st_ino,
-	                                 &expected, err, err_len);
+	if (confine_recheck_fd_policy(&policy, target_rdev,
+	                              control.st_dev, control.st_ino,
+	                              proc_dir.st_dev, proc_dir.st_ino,
+	                              &expected, err, err_len) != 0) {
+		return -1;
+	}
+	if (proc_status_fd_out != NULL) {
+		*proc_status_fd_out = proc_status_fd;
+	}
+	return 0;
 }

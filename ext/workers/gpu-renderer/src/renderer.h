@@ -163,16 +163,29 @@ uint8_t confine_check_create(char *detail, size_t detail_len);
 uint8_t confine_check_connect(char *detail, size_t detail_len);
 
 /*
- * Reads the task phys_footprint in bytes into out_bytes.
- * Returns 0 on success or an errno value on failure.
+ * Reads the process memory footprint high-water mark in bytes into out_bytes.
+ * On macOS this is task phys_footprint; on Linux this is VmHWM read through
+ * the pinned /proc/self/status descriptor. Returns 0 on success or an errno
+ * value on failure.
  */
 int watchdog_sample_footprint(uint64_t *out_bytes);
 
+#if defined(__linux__)
 /*
- * Starts a detached thread that polls phys_footprint every
+ * Sets the pinned /proc/self/status descriptor opened before confinement.
+ * Call before watchdog_start or watchdog_sample_footprint.
+ */
+void watchdog_set_status_fd(int fd);
+#endif
+
+/*
+ * Starts a detached thread that polls the memory footprint every
  * GVX_GPU_WATCHDOG_PERIOD_MILLIS. Exits with GVX_GPU_EXIT_MEMORY_LIMIT
- * once armed and above limit_bytes. A limit_bytes of 0 starts nothing.
- * Returns 0 on success or an errno value on failure.
+ * once armed and above limit_bytes. On Linux, a bounded number of
+ * consecutive sampling failures after arming also writes a diagnostic and
+ * exits with GVX_GPU_EXIT_MEMORY_LIMIT. A limit_bytes of 0 starts nothing.
+ * On Linux, watchdog_set_status_fd must run first. Returns 0 on success or
+ * an errno value on failure.
  */
 int watchdog_start(uint64_t limit_bytes);
 
