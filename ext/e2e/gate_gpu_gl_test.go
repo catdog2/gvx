@@ -95,16 +95,17 @@ func parseEGLInfo(text string) map[string]string {
 	return out
 }
 
-// g3IsHardwareVirglRenderer reports whether renderer (the guest GL_RENDERER
-// value) proves the hardware virgl path on goos. Mesa virgl reports
-// "virgl (<host renderer>)"; that prefix is required on every host, and the
-// shared softwareRendererRE rejects a software Mesa/ANGLE renderer
-// (llvmpipe, softpipe, lavapipe, or SwiftShader), including a software virgl
-// host whose name appears inside the parentheses. On darwin the host renderer
-// is Apple Silicon and must contain "Apple"; on linux the parenthesized name
-// is the host DRM GPU, so the virgl prefix and the software-renderer rejection
-// are the requirement. Other hosts run no G3 gate and report false.
-func g3IsHardwareVirglRenderer(goos, renderer string) bool {
+// g3IsSaneVirglRendererName reports whether the guest GL_RENDERER value
+// matches the expected Mesa virgl renderer-name pattern on goos. This is a
+// renderer-name sanity check, not proof of hardware acceleration. Mesa virgl
+// reports "virgl (<host renderer>)"; that prefix is required on every host,
+// and the shared softwareRendererRE rejects known software Mesa/ANGLE renderer
+// names (llvmpipe, softpipe, lavapipe, or SwiftShader), including a software
+// virgl host whose name appears inside the parentheses. On darwin the host
+// renderer name must contain "Apple"; on linux the virgl prefix and rejection
+// of known software renderer names are the check. A software renderer with an
+// unlisted name passes. Other hosts run no G3 gate and report false.
+func g3IsSaneVirglRendererName(goos, renderer string) bool {
 	if !strings.HasPrefix(renderer, g3VirglRendererPrefix) {
 		return false
 	}
@@ -131,6 +132,17 @@ func g3RunOutput(res gpuRunResult) string {
 		logTail = tail(string(data), 40)
 	}
 	return fmt.Sprintf("stdout:\n%s\nlog %s tail:\n%s", res.stdout, res.log, logTail)
+}
+
+// g3GuestExitError returns the failure message when a G3 guest run did not
+// exit 0. Both the control and virgl guest runs require a zero exit even when
+// every PASS marker is present. The message keeps the guest stdout and Sentry
+// log tail for failure diagnostics.
+func g3GuestExitError(name string, res gpuRunResult) string {
+	if res.code == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s guest exited %d, want 0; %s", name, res.code, g3RunOutput(res))
 }
 
 // runG3 runs g3.sh once and returns its GVX-G3 and GVX-GL values.
@@ -229,8 +241,8 @@ func TestE2EGateGPUOpenGL(t *testing.T) {
 		rec.Control = g3
 		control = g3
 		rec.KD1["control"] = scanGPULog(t, res.log).KD1
-		if res.code != 0 {
-			fail(t, "control guest exited %d, want 0; %s", res.code, g3RunOutput(res))
+		if msg := g3GuestExitError("control", res); msg != "" {
+			fail(t, "%s", msg)
 		}
 		if !strings.Contains(res.stdout, "GVX-G3 step=apt") {
 			fail(t, "control guest did not start (rungv exit %d): %s", res.code, rungvError(res.log))
@@ -268,8 +280,8 @@ func TestE2EGateGPUOpenGL(t *testing.T) {
 		for _, r := range scan.Refused {
 			t.Logf("refused ioctl: %s nr %s cmd %s: %s (files %d)", r.Name, r.Nr, r.Cmd, r.Error, r.Files)
 		}
-		if res.code != 0 {
-			fail(t, "virgl guest exited %d, want 0; %s", res.code, g3RunOutput(res))
+		if msg := g3GuestExitError("virgl", res); msg != "" {
+			fail(t, "%s", msg)
 		}
 		if !strings.Contains(res.stdout, "GVX-G3 step=apt") {
 			fail(t, "virgl guest did not start (rungv exit %d): %s", res.code, rungvError(res.log))
@@ -300,11 +312,11 @@ func TestE2EGateGPUOpenGL(t *testing.T) {
 			}
 		}
 		renderer := virglGL["gl_renderer"]
-		if !g3IsHardwareVirglRenderer(runtime.GOOS, renderer) {
+		if !g3IsSaneVirglRendererName(runtime.GOOS, renderer) {
 			if runtime.GOOS == "darwin" {
-				fail(t, "gl_renderer = %q, want prefix %q containing Apple without llvmpipe or softpipe", renderer, g3VirglRendererPrefix)
+				fail(t, "gl_renderer = %q, want renderer name with prefix %q containing Apple and no known software renderer", renderer, g3VirglRendererPrefix)
 			} else {
-				fail(t, "gl_renderer = %q, want prefix %q with a virgl host GPU and no software renderer", renderer, g3VirglRendererPrefix)
+				fail(t, "gl_renderer = %q, want renderer name with prefix %q and no known software renderer (sanity check, not a hardware guarantee)", renderer, g3VirglRendererPrefix)
 			}
 		}
 		if !strings.HasPrefix(virglGL["gl_version"], "OpenGL ES 3.") {
@@ -366,7 +378,7 @@ OpenGL ES profile renderer: device-should-not-appear
 `
 
 // TestG3FailureDiagnosticsIncludeStdoutAndLogTail verifies that g3RunOutput
-// keeps the guest output and the end of the Sentry log for a failed run.
+// formats the guest output and the end of the Sentry log for a failed run.
 func TestG3FailureDiagnosticsIncludeStdoutAndLogTail(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "sentry.log")
@@ -386,6 +398,55 @@ func TestG3FailureDiagnosticsIncludeStdoutAndLogTail(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("g3RunOutput() = %q, want substring %q", got, want)
 		}
+	}
+}
+
+// TestG3GuestExitErrorRejectsCompleteMarkersWithNonzeroExit verifies that the
+// shared guest exit validation used by both G3 guest cases rejects complete
+// PASS markers when the process exit is nonzero and keeps failure diagnostics.
+func TestG3GuestExitErrorRejectsCompleteMarkersWithNonzeroExit(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "sentry.log")
+	if err := os.WriteFile(logPath, []byte("sentry log tail\n"), 0o644); err != nil {
+		t.Fatalf("write %s: %v", logPath, err)
+	}
+	var stdout strings.Builder
+	stdout.WriteString("GVX-G3 step=apt\n")
+	stdout.WriteString("GVX-G3 probe_exit=0\n")
+	for _, ck := range g3ProbeChecks {
+		stdout.WriteString("GVX-GL " + ck + "=PASS\n")
+	}
+	stdout.WriteString("GVX-GL result=PASS\n")
+	stdout.WriteString("GVX-G3 done\n")
+	gl := keyValues(stdout.String(), "GVX-GL ")
+	if gl["result"] != "PASS" {
+		t.Fatalf("fixture result = %q, want PASS", gl["result"])
+	}
+	for _, ck := range g3ProbeChecks {
+		if gl[ck] != "PASS" {
+			t.Fatalf("fixture %s = %q, want PASS", ck, gl[ck])
+		}
+	}
+	for _, name := range []string{"control", "virgl"} {
+		msg := g3GuestExitError(name, gpuRunResult{code: 1, stdout: stdout.String(), log: logPath})
+		if msg == "" {
+			t.Errorf("g3GuestExitError(%q, complete PASS markers, exit 1) = empty, want rejection", name)
+			continue
+		}
+		for _, want := range []string{
+			fmt.Sprintf("%s guest exited 1, want 0", name),
+			"GVX-GL result=PASS",
+			"GVX-G3 done",
+			"log " + logPath,
+			"sentry log tail",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("g3GuestExitError(%q) = %q, want substring %q", name, msg, want)
+			}
+		}
+	}
+	if msg := g3GuestExitError("virgl", gpuRunResult{code: 0, stdout: stdout.String(), log: logPath}); msg != "" {
+		t.Errorf("g3GuestExitError(virgl, exit 0) = %q, want empty", msg)
 	}
 }
 
@@ -423,10 +484,11 @@ func TestParseEGLInfoMissingSection(t *testing.T) {
 	}
 }
 
-// TestG3IsHardwareVirglRenderer covers the platform-specific GL_RENDERER
-// predicate of gate G3: Apple is required on darwin only, while linux accepts
-// a non-software virgl host GPU and rejects llvmpipe and softpipe.
-func TestG3IsHardwareVirglRenderer(t *testing.T) {
+// TestG3IsSaneVirglRendererName covers the platform-specific renderer-name
+// sanity check of gate G3: Apple is required on darwin only, while linux
+// accepts a virgl renderer name and rejects known software renderer names
+// such as llvmpipe and softpipe.
+func TestG3IsSaneVirglRendererName(t *testing.T) {
 	tests := []struct {
 		name     string
 		goos     string
@@ -451,8 +513,8 @@ func TestG3IsHardwareVirglRenderer(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := g3IsHardwareVirglRenderer(tc.goos, tc.renderer); got != tc.want {
-				t.Errorf("g3IsHardwareVirglRenderer(%q, %q) = %v, want %v", tc.goos, tc.renderer, got, tc.want)
+			if got := g3IsSaneVirglRendererName(tc.goos, tc.renderer); got != tc.want {
+				t.Errorf("g3IsSaneVirglRendererName(%q, %q) = %v, want %v", tc.goos, tc.renderer, got, tc.want)
 			}
 		})
 	}
