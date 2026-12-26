@@ -223,8 +223,9 @@ type ValidationEnv struct {
 }
 
 type PreLockdownEnv struct {
-	PlatformName     string // "hvf", "whpx", or "systrap"
+	PlatformName     string // "hvf", "whpx", "kvm", or "systrap"
 	HostMappingAlign uint64 // 16384 on hvf and 16K Linux; 4096 on whpx, 4K Linux, winsystrap
+	HostBlockSize    uint64 // resolved backend host block size; 0 when the platform maps single guest pages
 	HostRAMBytes     uint64
 	SharedMemory     *shm.Importer
 	SpawnHelper      func(ctx context.Context, spec HelperSpec) (*HelperProcess, error)
@@ -250,6 +251,8 @@ type BoundExtension interface {
 	Stats() (json.RawMessage, error)
 }
 ```
+
+`PreLockdownEnv.HostBlockSize` is zero when the resolved backend maps single guest pages. Linux `systrap` with sub-block translation reports 16 KiB; backends without host-block translation report zero.
 
 Seam 1 enforces these mandatory contracts:
 

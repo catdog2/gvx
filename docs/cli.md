@@ -414,7 +414,7 @@ Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongs
 | Rule | Behavior |
 | :--- | :--- |
 | **Renderer search** | Tries `-gpu-renderer`, `GVX_GPU_RENDERER`, `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer`. On Windows, the file name of both bundle paths ends with `.exe`. |
-| **Missing renderer** | Exits with an error listing searched paths or stderr output. Never falls back silently to software rendering. |
+| **Missing renderer** | Exits with an error listing searched paths or stderr output. Does not substitute a software renderer when the worker is missing. |
 | **Guest drivers** | `venus` requires guest `mesa-vulkan-drivers`; `virgl` requires guest `libgl1-mesa-dri` and `libegl-mesa0`. |
 | **Checkpointing** | Refuses `-checkpoint-dir`, `rungvx restore`, and control-socket checkpoints. Other control subcommands stay active. |
 | **Memory cap** | Defaults to the smaller of 4 GiB and 25% of host RAM; override with `-gpu-memory-limit`. |
@@ -426,7 +426,7 @@ Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongs
 | **Windows device loss** | The worker ends with exit code 8 when the host removes or resets the GPU device, and the error names `device lost`. The worker never opens a second device. |
 | **Windows memory cap** | Enforced by the Windows Job Object (`JOB_OBJECT_LIMIT_JOB_MEMORY`), Go's soft memory limit (`debug.SetMemoryLimit`), and render-node resource accounting. |
 | **Linux systrap host pages** | VirGL requires 4 KiB host pages with systrap sub-block mode off. This limit does not affect non-GPU sandboxes. |
-| **Linux render node** | The worker opens exactly one host DRM render node, `/dev/dri/renderD128` unless `GVX_GPU_RENDER_NODE` selects another. The client passes that variable through the worker's scrubbed environment and otherwise inherits no host variable. The worker requires a real render node and never falls back to a card node or software rendering. The Sentry never opens the node. Its Linux grants allow descriptor receive on the renderer socket and read-only memfd seal queries. |
+| **Linux render node** | The worker opens exactly one host DRM render node, `/dev/dri/renderD128` unless `GVX_GPU_RENDER_NODE` selects another. The client passes that variable through the worker's scrubbed environment and otherwise inherits no host variable. The worker requires a real render node and does not substitute a card node. See [component limits](components/gpu-extension.md#3-component-limits) for the EGL/GBM admission check. The Sentry never opens the node. Its Linux grants allow descriptor receive on the renderer socket and read-only memfd seal queries. |
 | **Linux confinement** | The worker disables core dumps and restricts DRM ioctls to descriptors for the selected render node. It exits if it cannot apply confinement before reading guest requests. See [GPU extension limits](components/gpu-extension.md#3-component-limits). |
 | **Linux worker build** | Build the C EGL/GBM VirGL worker with Meson and Ninja on `linux/amd64` or `linux/arm64`. See [`ext/workers/gpu-renderer/README.md`](../ext/workers/gpu-renderer/README.md) for dependencies, the pinned `virglrenderer` fetch, `meson test` verification, and `-gpu-renderer` wiring. |
 
