@@ -217,10 +217,22 @@ func TestBlobStubProducerChild(t *testing.T) {
 
 func runBlobStubProducer(t *testing.T, fdNum int) {
 	t.Helper()
-	producerFile := os.NewFile(uintptr(fdNum), "blob-stub-producer-memfd")
-	// producerFile aliases the importer's retained descriptor. Clear its
-	// finalizer so garbage collection never closes that descriptor.
-	runtime.SetFinalizer(producerFile, nil)
+	// DataFD returns the importer's borrowed descriptor. Duplicate it so the
+	// producer harness owns the copy and closes only that duplicate.
+	dupFD, err := unix.FcntlInt(uintptr(fdNum), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("duplicate producer descriptor %d: %v", fdNum, err)
+	}
+	producerFile := os.NewFile(uintptr(dupFD), "blob-stub-producer-memfd")
+	if producerFile == nil {
+		_ = unix.Close(dupFD)
+		t.Fatalf("NewFile(producer fd %d) returned nil", dupFD)
+	}
+	defer func() {
+		if err := producerFile.Close(); err != nil {
+			t.Errorf("Close(producer duplicate): %v", err)
+		}
+	}()
 
 	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 15*time.Second)
 	defer cancel()
@@ -228,7 +240,6 @@ func runBlobStubProducer(t *testing.T, fdNum int) {
 	cmd.Env = append(os.Environ(), blobStubProducerEnv+"=1")
 	cmd.ExtraFiles = []*os.File{producerFile}
 	out, err := cmd.CombinedOutput()
-	runtime.KeepAlive(producerFile)
 	if ctx.Err() == stdcontext.DeadlineExceeded {
 		t.Fatalf("separate producer process timed out:\n%s", out)
 	}

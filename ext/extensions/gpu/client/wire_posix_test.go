@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -159,6 +160,17 @@ func (lc *fdLeakCheck) assertAllClosed() {
 
 func newWireTestClient(t *testing.T, reqTimeout time.Duration) (*Client, int, *wireTestSink, func()) {
 	t.Helper()
+	c, peerFD, sink, cleanup, startReader := newWireTestClientDeferred(t, reqTimeout)
+	startReader()
+	return c, peerFD, sink, cleanup
+}
+
+// newWireTestClientDeferred creates a socketpair client without starting the
+// reader loop. The returned startReader function launches the reader once.
+// Tests that queue fragmented input before the reader call startReader after
+// those writes.
+func newWireTestClientDeferred(t *testing.T, reqTimeout time.Duration) (*Client, int, *wireTestSink, func(), func()) {
+	t.Helper()
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 	if err != nil {
 		t.Fatalf("Socketpair: %v", err)
@@ -204,9 +216,6 @@ func newWireTestClient(t *testing.T, reqTimeout time.Duration) (*Client, int, *w
 	sink := newWireTestSink()
 	c.SetEventSink(sink)
 
-	c.wg.Add(1)
-	go c.readLoop()
-
 	peerFD := fds[1]
 	peerClosed := false
 	cleanup := func() {
@@ -218,7 +227,14 @@ func newWireTestClient(t *testing.T, reqTimeout time.Duration) (*Client, int, *w
 		c.wg.Wait()
 	}
 	t.Cleanup(cleanup)
-	return c, peerFD, sink, cleanup
+	var startOnce sync.Once
+	startReader := func() {
+		startOnce.Do(func() {
+			c.wg.Add(1)
+			go c.readLoop()
+		})
+	}
+	return c, peerFD, sink, cleanup, startReader
 }
 
 func waitRendererLost(t *testing.T, sink *wireTestSink) error {
@@ -361,9 +377,18 @@ func TestReadRejectsDescriptorOnPayloadWithoutLeak(t *testing.T) {
 }
 
 func TestReadRejectsDescriptorAfterHeaderByteZero(t *testing.T) {
-	c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+	c, peerFD, sink, cleanup, startReader := newWireTestClientDeferred(t, 2*time.Second)
 	leaks := newFDLeakCheck(t)
 	leaks.trackClient(c, peerFD)
+
+	// On Linux, queue both header pieces before the reader starts so one
+	// recvmsg deterministically sees the coalesced stream. Otherwise the
+	// reader could consume the prefix separately and reject the later
+	// descriptor without exercising the coalescing case. Darwin keeps the
+	// reader running before the writes.
+	if runtime.GOOS != "linux" {
+		startReader()
+	}
 
 	// Send the first header bytes without a descriptor, then attach the
 	// descriptor to the remaining bytes. The descriptor is therefore sent
@@ -388,6 +413,10 @@ func TestReadRejectsDescriptorAfterHeaderByteZero(t *testing.T) {
 		t.Fatalf("Sendmsg tail header bytes with fd: %v", err)
 	}
 	closeSendFDs()
+
+	if runtime.GOOS == "linux" {
+		startReader()
+	}
 
 	// The client reads byte 0 in its own recvmsg. The later descriptor
 	// reaches a read with got > 0 and is rejected on both Linux and Darwin,
