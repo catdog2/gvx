@@ -359,8 +359,8 @@ func (c *Client) UnrefResource(ctxID, resID uint32) error {
 	return c.send(cl, payload, nil)
 }
 
-// Close ends the renderer: it marks the client lost, closes the socket so the
-// renderer reads end of file, waits up to KillGrace for the exit, sends
+// Close ends the renderer: it marks the client lost, disconnects the socket so
+// the renderer reads end of file, waits up to KillGrace for the exit, sends
 // SIGKILL after that, reaps the process, and waits for every goroutine of the
 // client. It returns nil. Later calls return an error that wraps
 // gpuproto.ErrRendererLost. Close is safe to call more than once.
@@ -369,8 +369,6 @@ func (c *Client) Close() error {
 		c.lose(errClosed, false)
 		// An asynchronous loss may not have disconnected the socket yet.
 		c.shutdownRendererSocket()
-		// Once seccomp is active, the disconnected descriptor stays reserved.
-		_ = c.conn.Close()
 		timer := time.NewTimer(KillGrace)
 		select {
 		case <-c.proc.exited:
@@ -379,6 +377,9 @@ func (c *Client) Close() error {
 			c.proc.kill()
 		}
 		c.wg.Wait()
+		// The reader has discarded any messages still queued on this socket.
+		// Once seccomp is active, the disconnected descriptor stays reserved.
+		_ = c.conn.Close()
 	})
 	return nil
 }
@@ -427,6 +428,31 @@ func (c *Client) shutdownRendererSocket() {
 	}
 	_ = c.raw.Control(func(fd uintptr) {
 		_ = unix.Shutdown(int(fd), unix.SHUT_RDWR)
+	})
+}
+
+// drainPinnedRendererSocket discards unread rights before the reader exits.
+// A shutdown prevents further sends but does not empty a Linux socket queue.
+// With no ancillary buffer, the kernel discards the queued rights itself.
+func (c *Client) drainPinnedRendererSocket() {
+	c.mu.Lock()
+	pinned := c.pinned
+	c.mu.Unlock()
+	if !pinned {
+		return
+	}
+	c.shutdownRendererSocket()
+	_ = c.raw.Control(func(fd uintptr) {
+		var discard [4096]byte
+		for {
+			n, _, _, _, err := unix.Recvmsg(int(fd), discard[:], nil, unix.MSG_DONTWAIT)
+			if err == unix.EINTR {
+				continue
+			}
+			if err != nil || n == 0 {
+				return
+			}
+		}
 	})
 }
 
@@ -561,6 +587,7 @@ func (c *Client) readLoop() {
 	}
 
 	<-c.failed
+	c.drainPinnedRendererSocket()
 	c.mu.Lock()
 	sink := c.sink
 	lostErr := c.lost

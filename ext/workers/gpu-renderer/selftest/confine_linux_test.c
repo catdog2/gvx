@@ -35,7 +35,6 @@
 #include "src/confine.h"
 #include "gvx_gpu_protocol.h"
 
-#include <drm/drm.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -44,10 +43,24 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/*
+ * Local generic ioctl request with the DRM ioctl type number 'd'. The seccomp
+ * filter classifies ioctl requests by their type field, so the GPU-free test
+ * does not need libdrm or a kernel DRM UAPI header. /dev/null has no ioctl
+ * handler and returns ENOTTY when this request reaches the kernel.
+ */
+#define GVX_SELFTEST_DRM_IOCTL _IOWR('d', 0x00, int)
 
 static int g_failures;
 
@@ -68,6 +81,84 @@ static void check_denied(const char *name, long rc, int err)
 	}
 	g_failures++;
 	printf("FAIL %s: rc=%ld errno=%d (%s)\n", name, rc, err, strerror(err));
+}
+
+/*
+ * Covers the production dumpability path in a child so the test process keeps
+ * its own core and dump settings. No render node is needed.
+ */
+static bool check_production_dumpability(void)
+{
+	pid_t pid = fork();
+	if (pid < 0) {
+		printf("FAIL production-dumpability: fork: %s\n", strerror(errno));
+		return false;
+	}
+	if (pid == 0) {
+		char err[128] = {0};
+		if (confine_disable_dumps(err, sizeof(err)) != 0) {
+			_exit(2);
+		}
+		struct rlimit core;
+		if (getrlimit(RLIMIT_CORE, &core) != 0) {
+			_exit(3);
+		}
+		if (core.rlim_cur != 0 || core.rlim_max != 0) {
+			_exit(4);
+		}
+		if (prctl(PR_GET_DUMPABLE, 0L, 0L, 0L, 0L) != 0) {
+			_exit(5);
+		}
+		_exit(0);
+	}
+	int status = 0;
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+		return true;
+	}
+	if (WIFEXITED(status)) {
+		printf("FAIL production-dumpability: child exit %d\n", WEXITSTATUS(status));
+	} else {
+		printf("FAIL production-dumpability: child status 0x%x\n", status);
+	}
+	return false;
+}
+
+/* Covers the pure DRM/accel device classification with synthetic rdevs. */
+static void check_drm_classification(void)
+{
+	const dev_t render = makedev(226, 128);
+	const dev_t target = makedev(226, 128);
+
+	check("classify-render-node-selected",
+	      confine_classify_fd(S_IFCHR | 0600, render, target) == CONFINE_FD_SELECTED_NODE);
+	check("classify-reject-primary-card",
+	      confine_classify_fd(S_IFCHR | 0600, makedev(226, 0), target) ==
+	          CONFINE_FD_UNEXPECTED_DRM);
+	check("classify-reject-control-node",
+	      confine_classify_fd(S_IFCHR | 0600, makedev(226, 64), target) ==
+	          CONFINE_FD_UNEXPECTED_DRM);
+	check("classify-reject-other-render-node",
+	      confine_classify_fd(S_IFCHR | 0600, makedev(226, 129), target) ==
+	          CONFINE_FD_UNEXPECTED_DRM);
+	check("classify-reject-accel-node",
+	      confine_classify_fd(S_IFCHR | 0600, makedev(261, 0), target) ==
+	          CONFINE_FD_UNEXPECTED_DRM);
+	check("classify-ignore-other-char-device",
+	      confine_classify_fd(S_IFCHR | 0600, makedev(1, 3), target) ==
+	          CONFINE_FD_IGNORE);
+	check("classify-ignore-regular-file",
+	      confine_classify_fd(S_IFREG | 0600, target, target) == CONFINE_FD_IGNORE);
+
+	check("render-node-helper-render-minor",
+	      confine_rdev_is_render_node(makedev(226, 128)));
+	check("render-node-helper-extended-minor",
+	      confine_rdev_is_render_node(makedev(226, 200)));
+	check("render-node-helper-rejects-primary",
+	      !confine_rdev_is_render_node(makedev(226, 0)));
+	check("render-node-helper-rejects-accel",
+	      !confine_rdev_is_render_node(makedev(261, 0)));
 }
 
 /* Reads/writes exactly len bytes, retrying EINTR. Returns 0 on success. */
@@ -156,6 +247,9 @@ int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 
+	check_drm_classification();
+	check("production-dumpability", check_production_dumpability());
+
 	int peer_fd = -1;
 	if (setup_control_socket(&peer_fd) < 0) {
 		printf("FATAL control socket: %s\n", strerror(errno));
@@ -180,6 +274,41 @@ int main(void)
 		printf("FATAL open standin: %s\n", strerror(errno));
 		return 1;
 	}
+	struct stat drm_st, control_st;
+	if (fstat(drm_standin, &drm_st) != 0 ||
+	    fstat(GVX_GPU_SOCKET_FD, &control_st) != 0) {
+		printf("FATAL fstat standin: %s\n", strerror(errno));
+		return 1;
+	}
+
+	/*
+	 * The production post-initialization validator rejects a descriptor
+	 * that is not a DRM render node. /dev/null is the GPU-free stand-in and
+	 * must be rejected before any filter exists.
+	 */
+	char validate_err[256] = {0};
+	check("validate-render-node-rejects-standin",
+	      confine_validate_render_node_fds(drm_standin, validate_err,
+	                                       sizeof(validate_err)) != 0 &&
+	          strstr(validate_err, "render node") != NULL);
+
+	/*
+	 * Open /proc/self/fd and an unrelated directory before the filter. After
+	 * TSYNC open/openat are denied. The filter pins only the /proc/self/fd
+	 * descriptor number for getdents64, so the production post-filter recheck
+	 * can re-read it while other directory descriptors stay denied.
+	 */
+	int proc_fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	int other_dir = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (proc_fd_dir < 0 || other_dir < 0) {
+		printf("FATAL open directory: %s\n", strerror(errno));
+		return 1;
+	}
+	struct stat proc_st;
+	if (fstat(proc_fd_dir, &proc_st) != 0) {
+		printf("FATAL fstat /proc/self/fd: %s\n", strerror(errno));
+		return 1;
+	}
 
 	/* A pthread that already exists when the TSYNC filter is installed. */
 	struct pre_args pre = { go_pipe[0], res_pipe[1] };
@@ -200,6 +329,7 @@ int main(void)
 		.drm_fds = drm_fds,
 		.drm_fd_count = 1,
 		.control_fd = GVX_GPU_SOCKET_FD,
+		.proc_fd_dir = proc_fd_dir,
 	};
 	char err[256] = {0};
 	if (confine_install_fd_policy(&policy, err, sizeof(err)) != 0) {
@@ -216,6 +346,101 @@ int main(void)
 	else
 		check_denied("tsync-existing-pthread-open-denied", tres.open_rc, tres.open_errno);
 	pthread_join(pre_tid, NULL);
+
+	/*
+	 * Production post-filter recheck with the stand-in fd and control
+	 * socket: re-enumeration through the pinned /proc/self/fd directory must
+	 * see no unexpected DRM/accel descriptor and retain the policy
+	 * identities. Passing it under the installed filter also covers the
+	 * getdents64 grant on the pinned descriptor number. Mismatched directory,
+	 * target, or control identities must fail closed.
+	 */
+	char recheck_err[256] = {0};
+	int recheck_rc = confine_recheck_fd_policy(&policy,
+	                                           drm_st.st_rdev,
+	                                           control_st.st_dev,
+	                                           control_st.st_ino,
+	                                           proc_st.st_dev,
+	                                           proc_st.st_ino,
+	                                           recheck_err, sizeof(recheck_err));
+	check("production-post-filter-recheck-standin", recheck_rc == 0);
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       drm_st.st_rdev,
+	                                       control_st.st_dev,
+	                                       control_st.st_ino,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino + 1,
+	                                       recheck_err, sizeof(recheck_err));
+	check("production-post-filter-recheck-rejects-scan-dir-mismatch",
+	      recheck_rc != 0 && strstr(recheck_err, "changed identity") != NULL);
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       makedev(major(drm_st.st_rdev),
+	                                               minor(drm_st.st_rdev) + 1u),
+	                                       control_st.st_dev,
+	                                       control_st.st_ino,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino,
+	                                       recheck_err, sizeof(recheck_err));
+	check("production-post-filter-recheck-rejects-mismatch",
+	      recheck_rc != 0 && strstr(recheck_err, "changed identity") != NULL);
+	recheck_err[0] = '\0';
+	recheck_rc = confine_recheck_fd_policy(&policy,
+	                                       drm_st.st_rdev,
+	                                       control_st.st_dev,
+	                                       control_st.st_ino + 1,
+	                                       proc_st.st_dev,
+	                                       proc_st.st_ino,
+	                                       recheck_err, sizeof(recheck_err));
+	check("production-post-filter-recheck-rejects-control-mismatch",
+	      recheck_rc != 0 && strstr(recheck_err, "changed identity") != NULL);
+
+	/*
+	 * The pinned /proc/self/fd descriptor allows getdents64. An unrelated
+	 * directory descriptor and a fcntl duplicate both fail with EPERM. Close
+	 * and replacement of the pinned number also fail, and the directory
+	 * descriptor remains usable afterward.
+	 */
+	char dirbuf[256];
+	errno = 0;
+	if (lseek(proc_fd_dir, 0, SEEK_SET) < 0) {
+		check("allow-getdents-pinned-scan-dir", false);
+	} else {
+		long gd = syscall(SYS_getdents64, proc_fd_dir, dirbuf, sizeof(dirbuf));
+		check("allow-getdents-pinned-scan-dir", gd > 0);
+	}
+	errno = 0;
+	long gd_other = syscall(SYS_getdents64, other_dir, dirbuf, sizeof(dirbuf));
+	check_denied("deny-getdents-unrelated-dir", gd_other, errno);
+
+	int dir_alias = fcntl(proc_fd_dir, F_DUPFD_CLOEXEC, 64);
+	if (dir_alias < 0) {
+		check("deny-getdents-duplicate-scan-dir-fd", false);
+	} else {
+		errno = 0;
+		long gd_alias = syscall(SYS_getdents64, dir_alias, dirbuf,
+		                        sizeof(dirbuf));
+		check_denied("deny-getdents-duplicate-scan-dir-fd", gd_alias, errno);
+		close(dir_alias);
+	}
+
+	errno = 0;
+	int close_scan_dir = close(proc_fd_dir);
+	check_denied("deny-close-scan-dir-pinned", close_scan_dir, errno);
+
+	errno = 0;
+	int replace_scan_dir = dup2(other_dir, proc_fd_dir);
+	check_denied("deny-replace-scan-dir-pinned", replace_scan_dir, errno);
+
+	errno = 0;
+	if (lseek(proc_fd_dir, 0, SEEK_SET) < 0) {
+		check("pinned-scan-dir-retained-after-denied-close", false);
+	} else {
+		long gd_retained = syscall(SYS_getdents64, proc_fd_dir, dirbuf,
+		                           sizeof(dirbuf));
+		check("pinned-scan-dir-retained-after-denied-close", gd_retained > 0);
+	}
 
 	/* Host open() and socket() are denied from the confined main thread. */
 	errno = 0;
@@ -311,10 +536,9 @@ int main(void)
 	 * reaches the kernel. The stand-in is not a DRM device, so the kernel
 	 * answers ENOTTY rather than seccomp EPERM.
 	 */
-	struct drm_version ver;
-	memset(&ver, 0, sizeof(ver));
+	int ioctl_arg = 0;
 	errno = 0;
-	int io_designated = ioctl(drm_standin, DRM_IOCTL_VERSION, &ver);
+	int io_designated = ioctl(drm_standin, GVX_SELFTEST_DRM_IOCTL, &ioctl_arg);
 	check("drm-ioctl-designated-fd-enotty",
 	      io_designated < 0 && errno == ENOTTY);
 
@@ -323,7 +547,7 @@ int main(void)
 	 * stopped by the filter with EPERM and never reaches the kernel.
 	 */
 	errno = 0;
-	int io_unrelated = ioctl(normal_fd, DRM_IOCTL_VERSION, &ver);
+	int io_unrelated = ioctl(normal_fd, GVX_SELFTEST_DRM_IOCTL, &ioctl_arg);
 	check_denied("drm-ioctl-unrelated-fd-eperm", io_unrelated, errno);
 
 	/* close() on a protected descriptor is denied with EPERM. */
@@ -333,7 +557,7 @@ int main(void)
 
 	/* The denied close did not release the slot: the fd is still open. */
 	errno = 0;
-	int io_retained = ioctl(drm_standin, DRM_IOCTL_VERSION, &ver);
+	int io_retained = ioctl(drm_standin, GVX_SELFTEST_DRM_IOCTL, &ioctl_arg);
 	check("protected-fd-retained-after-denied-close",
 	      io_retained < 0 && errno == ENOTTY);
 
@@ -353,6 +577,8 @@ int main(void)
 	close(go_pipe[0]); close(go_pipe[1]);
 	close(res_pipe[0]); close(res_pipe[1]);
 	close(new_pipe[0]); close(new_pipe[1]);
+	close(other_dir);
+	/* proc_fd_dir stays pinned until process exit. */
 	close(peer_fd);
 	close(GVX_GPU_SOCKET_FD);
 

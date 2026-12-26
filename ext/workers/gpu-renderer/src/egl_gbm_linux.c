@@ -25,9 +25,12 @@
  * destruction, and make-current to these callbacks, matching the CGL model.
  *
  * The render node, GBM device, and EGL display are all opened before
- * confine_apply installs the seccomp filter. After confinement the worker
- * only issues DRM ioctls on the retained node descriptor and uses the already
- * loaded userspace driver; the filter allows exactly that.
+ * confine_apply installs the seccomp filter. Initialization may open only the
+ * selected render node: gl_cgl_init rejects any other DRM or accel character
+ * device retained by EGL/GBM, and confine_apply checks again before installing
+ * the filter. After confinement the worker only issues DRM ioctls on the
+ * retained node descriptors and uses the already loaded userspace driver; the
+ * filter allows exactly that.
  */
 
 #include "renderer.h"
@@ -55,9 +58,6 @@
 #define GVX_GPU_RENDER_NODE_ENV "GVX_GPU_RENDER_NODE"
 #define GVX_GPU_RENDER_NODE_DEFAULT "/dev/dri/renderD128"
 
-#define GVX_DRM_MAJOR 226u
-#define GVX_DRM_RENDER_MINOR 128u
-
 #define EGL_INIT_CONFIG_ATTRIBS 8
 #define EGL_CONTEXT_ATTRIBS 16
 
@@ -82,10 +82,9 @@ static bool is_render_node(int fd, const char *path, char *err, size_t err_len)
 		snprintf(err, err_len, "%s is not a character device", path);
 		return false;
 	}
-	unsigned int maj = major(st.st_rdev);
-	unsigned int mn = minor(st.st_rdev);
-	if (maj != GVX_DRM_MAJOR || mn < GVX_DRM_RENDER_MINOR) {
-		snprintf(err, err_len, "%s is not a DRM render node (device %u:%u)", path, maj, mn);
+	if (!confine_rdev_is_render_node(st.st_rdev)) {
+		snprintf(err, err_len, "%s is not a DRM render node (device %u:%u)",
+		         path, major(st.st_rdev), minor(st.st_rdev));
 		return false;
 	}
 	return true;
@@ -237,6 +236,16 @@ int gl_cgl_init(char *err, size_t err_len)
 	    strstr(renderer_buf, "Generic") != NULL) {
 		snprintf(err, err_len, "software OpenGL renderer rejected: %s (%s)",
 		         renderer_buf, version_buf);
+		return -1;
+	}
+
+	/*
+	 * EGL/GBM and the loaded GL driver must not retain a DRM primary,
+	 * control, other render, or accel node descriptor. This validates the
+	 * post-initialization descriptor state separately from the serving
+	 * seccomp policy installed later by confine_apply.
+	 */
+	if (confine_validate_render_node_fds(g_drm_fd, err, err_len) != 0) {
 		return -1;
 	}
 

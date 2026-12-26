@@ -19,8 +19,9 @@
  * task_info; the Linux equivalent is the resident-set high-water mark from
  * getrusage(RUSAGE_SELF). ru_maxrss is reported in kilobytes on Linux. The
  * seccomp filter installed by confine_linux.c allows getrusage, the watchdog
- * nanosleep/futex calls, and the pthread_create clone flags, so the detached
- * thread starts and runs after confinement.
+ * nanosleep/futex calls, and glibc's pthread_create clone flags, so the
+ * detached thread starts and runs after confinement. confine.h rejects libcs
+ * whose thread creation uses a different flag set.
  */
 
 #include "renderer.h"

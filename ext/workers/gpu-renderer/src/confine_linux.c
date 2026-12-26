@@ -20,9 +20,9 @@
 
 #include "confine.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -38,6 +38,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -51,6 +52,12 @@
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "seccomp argument byte order");
 
+/*
+ * glibc's pthread_create uses exactly these legacy clone flags when kernel
+ * clone3 is unavailable (clone3 returns ENOSYS above). confine.h rejects
+ * musl and other libcs at compile time because they add different flags, such
+ * as CLONE_DETACHED, which this rule does not accept.
+ */
 #define PTHREAD_FLAGS (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | \
                        CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID)
 
@@ -63,9 +70,57 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "seccomp argument byte
 #define CONFINE_PROG_MAX 512u
 
 /*
- * Enumerates /proc/self/fd and records every open descriptor whose fstat
- * device identity equals target_rdev: the selected render node fd and any
- * duplicates Mesa/GBM/EGL created with dup or by reopening the node.
+ * Linux device majors for graphics-stack character devices. Major 226 carries
+ * DRM primary (card), control, and render minors; the render range starts at
+ * minor 128. The accel subsystem uses major 261. The worker's one-node
+ * invariant allows only the selected render node, so any other descriptor on
+ * either major is unexpected.
+ */
+#define CONFINE_DRM_MAJOR 226u
+#define CONFINE_DRM_RENDER_MINOR 128u
+#define CONFINE_DRM_ACCEL_MAJOR 261u
+
+bool confine_rdev_is_render_node(dev_t rdev)
+{
+	return major(rdev) == CONFINE_DRM_MAJOR &&
+	       minor(rdev) >= CONFINE_DRM_RENDER_MINOR;
+}
+
+static bool confine_rdev_is_drm(dev_t rdev)
+{
+	unsigned int maj = major(rdev);
+	return maj == CONFINE_DRM_MAJOR || maj == CONFINE_DRM_ACCEL_MAJOR;
+}
+
+enum confine_fd_class confine_classify_fd(mode_t mode, dev_t rdev,
+                                           dev_t target_rdev)
+{
+	if (!S_ISCHR(mode)) {
+		return CONFINE_FD_IGNORE;
+	}
+	if (rdev == target_rdev) {
+		return CONFINE_FD_SELECTED_NODE;
+	}
+	if (confine_rdev_is_drm(rdev)) {
+		return CONFINE_FD_UNEXPECTED_DRM;
+	}
+	return CONFINE_FD_IGNORE;
+}
+
+/* Linux getdents64 record layout on the supported 64-bit architectures. */
+struct confine_linux_dirent64 {
+	uint64_t d_ino;
+	int64_t d_off;
+	unsigned short d_reclen;
+	unsigned char d_type;
+	char d_name[];
+};
+
+/*
+ * Enumerates /proc/self/fd through dir_fd and records every open descriptor
+ * whose character-device rdev equals target_rdev: the selected render node fd
+ * and any duplicates Mesa/GBM/EGL created with dup or by reopening the node.
+ * Fails if any descriptor refers to another DRM or accel character device.
  *
  * Identity is st_rdev only. For a character device node, st_rdev is the kernel
  * device number (DRM major 226 plus the unique render minor), and the kernel
@@ -75,77 +130,183 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "seccomp argument byte
  * /proc/self/fd, or bind mounts with different filesystem inode numbers, while
  * rdev remains the stable ioctl authorization identity.
  *
- * Returns 0 on success. Fails if /proc/self/fd cannot be enumerated or the
- * result exceeds cap. A single EBADF means a concurrent thread closed that
- * descriptor during the scan; it is skipped, and the post-install recheck in
- * confine_apply covers any retained descriptor that changed identity.
+ * dir_fd must be an open /proc/self/fd directory descriptor; production opens
+ * it before seccomp because open/openat are denied afterward. The filter
+ * allows getdents64 only on that pinned descriptor number, so the post-TSYNC
+ * recheck can re-read it without granting directory reads elsewhere. Returns 0
+ * on success. Fails if /proc/self/fd cannot be enumerated, the result exceeds
+ * cap, or an unexpected DRM/accel descriptor is present. A single EBADF means
+ * a concurrent thread closed that descriptor during the scan; it is skipped.
  */
-static int confine_enumerate_node_fds(dev_t target_rdev, int *fds, size_t cap,
-                                      size_t *out_count, char *err, size_t err_len)
+static int confine_scan_dir_fds(int dir_fd, dev_t target_rdev, int *fds,
+                                size_t cap, size_t *out_count,
+                                char *err, size_t err_len)
 {
 	*out_count = 0;
-
-	DIR *dir = opendir("/proc/self/fd");
-	if (dir == NULL) {
-		snprintf(err, err_len, "opendir(/proc/self/fd): %s", strerror(errno));
+	if (dir_fd < 0) {
+		snprintf(err, err_len, "invalid /proc/self/fd directory descriptor %d",
+		         dir_fd);
+		return -1;
+	}
+	if (lseek(dir_fd, 0, SEEK_SET) < 0) {
+		snprintf(err, err_len, "lseek(/proc/self/fd): %s", strerror(errno));
 		return -1;
 	}
 
-	struct dirent *entry;
+	char buf[4096];
 	while (1) {
-		errno = 0;
-		entry = readdir(dir);
-		if (entry == NULL) {
+		long n = syscall(SYS_getdents64, dir_fd, buf, sizeof(buf));
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			snprintf(err, err_len, "getdents64(/proc/self/fd): %s",
+			         strerror(errno));
+			return -1;
+		}
+		if (n == 0) {
 			break;
 		}
 
-		const char *name = entry->d_name;
-		if (name[0] == '.') {
-			continue; /* "." and ".." */
-		}
+		size_t pos = 0;
+		while (pos < (size_t)n) {
+			if ((size_t)n - pos < offsetof(struct confine_linux_dirent64, d_name)) {
+				snprintf(err, err_len, "malformed /proc/self/fd entry");
+				return -1;
+			}
+			const struct confine_linux_dirent64 *d =
+				(const struct confine_linux_dirent64 *)(buf + pos);
+			if (d->d_reclen == 0 || d->d_reclen > (size_t)n - pos) {
+				snprintf(err, err_len, "malformed /proc/self/fd entry length");
+				return -1;
+			}
+			size_t name_max = d->d_reclen -
+			                  offsetof(struct confine_linux_dirent64, d_name);
+			size_t name_len = strnlen(d->d_name, name_max);
+			if (name_len == name_max) {
+				snprintf(err, err_len, "unterminated /proc/self/fd entry");
+				return -1;
+			}
 
-		bool numeric = true;
-		for (const char *c = name; *c != '\0'; c++) {
-			if (*c < '0' || *c > '9') {
-				numeric = false;
+			const char *name = d->d_name;
+			size_t reclen = d->d_reclen;
+			pos += reclen;
+
+			if (name[0] == '\0' || name[0] == '.') {
+				continue; /* "." and ".." */
+			}
+			bool numeric = true;
+			for (const char *c = name; *c != '\0'; c++) {
+				if (*c < '0' || *c > '9') {
+					numeric = false;
+					break;
+				}
+			}
+			if (!numeric) {
+				continue;
+			}
+
+			errno = 0;
+			char *end = NULL;
+			long value = strtol(name, &end, 10);
+			if (errno != 0 || end == name || *end != '\0' ||
+			    value < 0 || value > INT_MAX) {
+				snprintf(err, err_len, "invalid /proc/self/fd entry %s", name);
+				return -1;
+			}
+			int fd = (int)value;
+			struct stat st;
+			if (fstat(fd, &st) != 0) {
+				if (errno == EBADF) {
+					continue; /* closed by another thread during the scan */
+				}
+				snprintf(err, err_len, "fstat(/proc/self/fd/%s): %s",
+				         name, strerror(errno));
+				return -1;
+			}
+
+			switch (confine_classify_fd(st.st_mode, st.st_rdev, target_rdev)) {
+			case CONFINE_FD_SELECTED_NODE:
+				if (*out_count >= cap) {
+					snprintf(err, err_len,
+					         "render node descriptor count exceeds bound %zu", cap);
+					return -1;
+				}
+				fds[(*out_count)++] = fd;
+				break;
+			case CONFINE_FD_UNEXPECTED_DRM:
+				snprintf(err, err_len,
+				         "unexpected DRM device descriptor %d (device %u:%u; selected render node %u:%u)",
+				         fd, major(st.st_rdev), minor(st.st_rdev),
+				         major(target_rdev), minor(target_rdev));
+				return -1;
+			case CONFINE_FD_IGNORE:
 				break;
 			}
 		}
-		if (!numeric) {
-			continue;
-		}
-
-		int fd = atoi(name);
-		struct stat st;
-		if (fstat(fd, &st) != 0) {
-			if (errno == EBADF) {
-				continue; /* closed by another thread during the scan */
-			}
-			snprintf(err, err_len, "fstat(/proc/self/fd/%s): %s",
-			         name, strerror(errno));
-			closedir(dir);
-			return -1;
-		}
-
-		if (S_ISCHR(st.st_mode) && st.st_rdev == target_rdev) {
-			if (*out_count >= cap) {
-				snprintf(err, err_len,
-				         "render node descriptor count exceeds bound %zu", cap);
-				closedir(dir);
-				return -1;
-			}
-			fds[(*out_count)++] = fd;
-		}
 	}
+	return 0;
+}
 
-	if (errno != 0) {
-		snprintf(err, err_len, "readdir(/proc/self/fd): %s", strerror(errno));
-		closedir(dir);
+int confine_validate_render_node_fds(int render_fd, char *err, size_t err_len)
+{
+	if (err == NULL || err_len == 0) {
+		return -1;
+	}
+	if (render_fd < 0) {
+		snprintf(err, err_len, "render node descriptor %d is unavailable", render_fd);
+		return -1;
+	}
+	struct stat selected;
+	if (fstat(render_fd, &selected) != 0) {
+		snprintf(err, err_len, "stat render node descriptor %d: %s",
+		         render_fd, strerror(errno));
+		return -1;
+	}
+	if (!S_ISCHR(selected.st_mode) ||
+	    !confine_rdev_is_render_node(selected.st_rdev)) {
+		snprintf(err, err_len,
+		         "descriptor %d is not a DRM render node (device %u:%u)",
+		         render_fd, major(selected.st_rdev), minor(selected.st_rdev));
 		return -1;
 	}
 
-	if (closedir(dir) != 0) {
-		snprintf(err, err_len, "closedir(/proc/self/fd): %s", strerror(errno));
+	int dir_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dir_fd < 0) {
+		snprintf(err, err_len, "open(/proc/self/fd): %s", strerror(errno));
+		return -1;
+	}
+	int drm_fds[CONFINE_MAX_DRM_FDS];
+	size_t drm_count = 0;
+	int rc = confine_scan_dir_fds(dir_fd, selected.st_rdev, drm_fds,
+	                              CONFINE_MAX_DRM_FDS, &drm_count, err, err_len);
+	int close_err = errno;
+	if (close(dir_fd) != 0 && rc == 0) {
+		snprintf(err, err_len, "close(/proc/self/fd): %s", strerror(errno));
+		rc = -1;
+	}
+	errno = close_err;
+	if (rc != 0) {
+		return -1;
+	}
+	if (drm_count == 0) {
+		snprintf(err, err_len,
+		         "no open descriptors match selected render node rdev %llu",
+		         (unsigned long long)selected.st_rdev);
+		return -1;
+	}
+	return 0;
+}
+
+int confine_disable_dumps(char *err, size_t err_len)
+{
+	const struct rlimit zero = { 0, 0 };
+	if (setrlimit(RLIMIT_CORE, &zero) != 0) {
+		snprintf(err, err_len, "setrlimit(RLIMIT_CORE): %s", strerror(errno));
+		return -1;
+	}
+	if (prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L) != 0) {
+		snprintf(err, err_len, "prctl(PR_SET_DUMPABLE): %s", strerror(errno));
 		return -1;
 	}
 	return 0;
@@ -194,10 +355,12 @@ static void bpf_allow_sys(struct bpf_buf *b, int nr)
  *
  * The filter is a strict allowlist whose terminal action is EPERM. DRM-class
  * ioctls reach the kernel only on the enumerated node fds. close is denied on
- * those fds and on the pinned serving socket, while close of any other fd is
- * allowed. dup2, dup3, close_range, and plain dup have no allow rule and stay
- * on the default EPERM path; fcntl F_DUPFD may create a new descriptor number,
- * but that number is absent from the fixed DRM set and gains no ioctl grant.
+ * those fds, the pinned serving socket, and the pinned /proc/self/fd directory,
+ * while close of any other fd is allowed. getdents64 is allowed only on the
+ * pinned directory descriptor number. dup2, dup3, close_range, and plain dup
+ * have no allow rule and stay on the default EPERM path; fcntl F_DUPFD may
+ * create a new descriptor number, but that number is absent from the fixed DRM
+ * and directory sets and gains no grant.
  */
 int confine_install_fd_policy(const struct confine_fd_policy *pol,
                               char *err, size_t err_len)
@@ -209,8 +372,10 @@ int confine_install_fd_policy(const struct confine_fd_policy *pol,
 	const int *drm = pol->drm_fds;
 	size_t ndrm = pol->drm_fd_count;
 	int ctl = pol->control_fd;
+	int proc_dir = pol->proc_fd_dir;
 
-	if ((ndrm > 0 && drm == NULL) || ndrm > CONFINE_MAX_DRM_FDS || ctl < -1) {
+	if ((ndrm > 0 && drm == NULL) || ndrm > CONFINE_MAX_DRM_FDS ||
+	    ctl < -1 || proc_dir < 0) {
 		snprintf(err, err_len, "invalid fd policy");
 		return -1;
 	}
@@ -219,6 +384,20 @@ int confine_install_fd_policy(const struct confine_fd_policy *pol,
 			snprintf(err, err_len, "invalid protected fd %d", drm[i]);
 			return -1;
 		}
+		if (drm[i] == proc_dir || (ctl >= 0 && drm[i] == ctl)) {
+			snprintf(err, err_len, "duplicate protected fd %d", drm[i]);
+			return -1;
+		}
+		for (size_t j = 0; j < i; j++) {
+			if (drm[j] == drm[i]) {
+				snprintf(err, err_len, "duplicate protected fd %d", drm[i]);
+				return -1;
+			}
+		}
+	}
+	if (ctl >= 0 && ctl == proc_dir) {
+		snprintf(err, err_len, "duplicate protected fd %d", ctl);
+		return -1;
 	}
 
 	/* Unprivileged seccomp requires NO_NEW_PRIVS; idempotent in production. */
@@ -283,13 +462,13 @@ int confine_install_fd_policy(const struct confine_fd_policy *pol,
 	bpf_allow_sys(&b, SYS_exit_group);
 
 	/*
-	 * close: deny on the protected DRM slots and the pinned serving socket,
-	 * allow on every other descriptor. Denying close on the protected numbers
-	 * keeps them assigned to their authorized file descriptions for the
-	 * filter lifetime, so a slot can never be closed and reused under a
-	 * standing grant.
+	 * close: deny on the protected DRM slots, the pinned serving socket, and
+	 * the pinned /proc/self/fd directory, allow on every other descriptor.
+	 * Denying close on the protected numbers keeps them assigned to their
+	 * authorized file descriptions for the filter lifetime, so a slot can
+	 * never be closed and reused under a standing grant.
 	 */
-	size_t nprotected = ndrm + (ctl >= 0 ? 1u : 0u);
+	size_t nprotected = ndrm + (ctl >= 0 ? 1u : 0u) + 1u;
 	size_t close_body = 1u + 2u * nprotected + 1u; /* LOAD fd, P*(EQ,ERR), ALLOW */
 	if (close_body > 255u) {
 		snprintf(err, err_len, "close filter body too large: %zu", close_body);
@@ -305,7 +484,16 @@ int confine_install_fd_policy(const struct confine_fd_policy *pol,
 		bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)ctl, 0, 1);
 		bpf_stmt(&b, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 	}
+	bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)proc_dir, 0, 1);
+	bpf_stmt(&b, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 	bpf_stmt(&b, BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+	/* getdents64: only on the pinned /proc/self/fd directory descriptor. */
+	bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, SYS_getdents64, 0, 4);
+	bpf_stmt(&b, BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+	bpf_emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)proc_dir, 0, 1);
+	bpf_stmt(&b, BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+	bpf_stmt(&b, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 
 	/* sendmsg: only on the pinned inherited serving socket. */
 	if (ctl >= 0) {
@@ -396,47 +584,149 @@ int confine_install_fd_policy(const struct confine_fd_policy *pol,
 }
 
 /*
+ * Production post-TSYNC recheck. TSYNC has confined every Mesa thread and the
+ * filter denies close and dup2/dup3/close_range on the protected numbers, so
+ * the granted descriptors cannot change identity from here on. Recheck the
+ * pinned /proc/self/fd directory identity, each granted descriptor, and the
+ * serving socket. Re-enumerate /proc/self/fd through the pinned directory
+ * before reading guest requests: a mismatch or unexpected DRM/accel descriptor
+ * means a pre-lock Mesa thread changed the retained state during or after the
+ * scan, so fail closed instead of serving with a stale or unexpected grant.
+ */
+int confine_recheck_fd_policy(const struct confine_fd_policy *policy,
+                              dev_t target_rdev,
+                              dev_t control_dev,
+                              ino_t control_ino,
+                              dev_t proc_dir_dev,
+                              ino_t proc_dir_ino,
+                              char *err, size_t err_len)
+{
+	if (policy == NULL || err == NULL || err_len == 0) {
+		return -1;
+	}
+	if ((policy->drm_fd_count > 0 && policy->drm_fds == NULL) ||
+	    policy->drm_fd_count > CONFINE_MAX_DRM_FDS ||
+	    policy->control_fd < -1 || policy->proc_fd_dir < 0) {
+		snprintf(err, err_len, "invalid fd policy");
+		return -1;
+	}
+
+	struct stat scan_dir;
+	if (fstat(policy->proc_fd_dir, &scan_dir) != 0 ||
+	    !S_ISDIR(scan_dir.st_mode) ||
+	    scan_dir.st_dev != proc_dir_dev ||
+	    scan_dir.st_ino != proc_dir_ino) {
+		snprintf(err, err_len,
+		         "proc fd directory descriptor %d changed identity after confinement",
+		         policy->proc_fd_dir);
+		return -1;
+	}
+
+	for (size_t i = 0; i < policy->drm_fd_count; i++) {
+		struct stat retained;
+		int fd = policy->drm_fds[i];
+		if (fd < 0 || fstat(fd, &retained) != 0 ||
+		    !S_ISCHR(retained.st_mode) ||
+		    retained.st_rdev != target_rdev) {
+			snprintf(err, err_len,
+			         "render node descriptor %d changed identity after confinement",
+			         fd);
+			return -1;
+		}
+	}
+
+	int drm_fds[CONFINE_MAX_DRM_FDS];
+	size_t drm_count = 0;
+	if (confine_scan_dir_fds(policy->proc_fd_dir, target_rdev, drm_fds,
+	                         CONFINE_MAX_DRM_FDS, &drm_count,
+	                         err, err_len) != 0) {
+		return -1;
+	}
+
+	if (policy->control_fd >= 0) {
+		struct stat retained;
+		if (fstat(policy->control_fd, &retained) != 0 ||
+		    !S_ISSOCK(retained.st_mode) ||
+		    retained.st_dev != control_dev ||
+		    retained.st_ino != control_ino) {
+			snprintf(err, err_len,
+			         "serving socket descriptor %d changed identity after confinement",
+			         policy->control_fd);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/*
  * Production entry point, called after EGL/GBM and virglrenderer init and
- * before the worker reads guest requests. Identifies the selected node from
- * the validated g_drm_fd, enumerates every descriptor to that node, installs
- * the dynamic allowlist, and rechecks the retained identities under the
- * filter. A failure exits the renderer rather than serving unconfined.
+ * before the worker reads guest requests. Disables dumps, identifies the
+ * selected render node from the validated g_drm_fd, rejects unexpected
+ * DRM/accel descriptors, enumerates every descriptor to the selected node,
+ * installs the dynamic allowlist, and rechecks the retained state under the
+ * filter. The pinned /proc/self/fd directory stays open until worker exit.
+ * A failure exits the renderer rather than serving unconfined.
  */
 int confine_apply(int drm_fd, int control_fd, char *err, size_t err_len)
 {
-	const struct rlimit zero = { 0, 0 };
-	if (setrlimit(RLIMIT_CORE, &zero) != 0) {
-		snprintf(err, err_len, "setrlimit(RLIMIT_CORE): %s", strerror(errno));
-		return -1;
-	}
-	if (prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L) != 0) {
-		snprintf(err, err_len, "prctl(PR_SET_DUMPABLE): %s", strerror(errno));
+	if (confine_disable_dumps(err, err_len) != 0) {
 		return -1;
 	}
 
 	struct stat control;
-	if (control_fd >= 0 && (fstat(control_fd, &control) != 0 || !S_ISSOCK(control.st_mode))) {
-		snprintf(err, err_len, "serving socket descriptor %d is unavailable", control_fd);
+	memset(&control, 0, sizeof(control));
+	if (control_fd >= 0 &&
+	    (fstat(control_fd, &control) != 0 || !S_ISSOCK(control.st_mode))) {
+		snprintf(err, err_len, "serving socket descriptor %d is unavailable",
+		         control_fd);
 		return -1;
 	}
 
 	struct stat selected;
-	if (drm_fd < 0 || fstat(drm_fd, &selected) != 0 || !S_ISCHR(selected.st_mode)) {
+	if (drm_fd < 0 || fstat(drm_fd, &selected) != 0 ||
+	    !S_ISCHR(selected.st_mode) ||
+	    !confine_rdev_is_render_node(selected.st_rdev)) {
 		snprintf(err, err_len, "selected render node fd %d is unavailable", drm_fd);
 		return -1;
 	}
 	dev_t target_rdev = selected.st_rdev;
 
+	/*
+	 * Open /proc/self/fd before installing the filter and retain it until
+	 * worker exit. The filter denies open/openat and allows getdents64 only
+	 * on this pinned descriptor number, so the post-TSYNC recheck can
+	 * re-read it without adding an open or directory-read grant elsewhere.
+	 */
+	int proc_fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (proc_fd_dir < 0) {
+		snprintf(err, err_len, "open(/proc/self/fd): %s", strerror(errno));
+		return -1;
+	}
+	struct stat proc_dir;
+	if (fstat(proc_fd_dir, &proc_dir) != 0) {
+		snprintf(err, err_len, "fstat(/proc/self/fd): %s", strerror(errno));
+		(void)close(proc_fd_dir);
+		return -1;
+	}
+	if (!S_ISDIR(proc_dir.st_mode)) {
+		snprintf(err, err_len, "open(/proc/self/fd) is not a directory");
+		(void)close(proc_fd_dir);
+		return -1;
+	}
+
 	int drm_fds[CONFINE_MAX_DRM_FDS];
 	size_t drm_count = 0;
-	if (confine_enumerate_node_fds(target_rdev, drm_fds, CONFINE_MAX_DRM_FDS,
-	                              &drm_count, err, err_len) != 0) {
+	if (confine_scan_dir_fds(proc_fd_dir, target_rdev, drm_fds,
+	                         CONFINE_MAX_DRM_FDS, &drm_count,
+	                         err, err_len) != 0) {
+		(void)close(proc_fd_dir);
 		return -1;
 	}
 	if (drm_count == 0) {
 		snprintf(err, err_len,
 		         "no open descriptors match selected render node rdev %llu",
 		         (unsigned long long)target_rdev);
+		(void)close(proc_fd_dir);
 		return -1;
 	}
 
@@ -444,38 +734,20 @@ int confine_apply(int drm_fd, int control_fd, char *err, size_t err_len)
 		.drm_fds = drm_fds,
 		.drm_fd_count = drm_count,
 		.control_fd = control_fd,
+		.proc_fd_dir = proc_fd_dir,
 	};
 	if (confine_install_fd_policy(&policy, err, err_len) != 0) {
+		(void)close(proc_fd_dir);
 		return -1;
 	}
 
 	/*
-	 * TSYNC has now confined every Mesa thread, and the filter denies close
-	 * and dup2/dup3/close_range on the protected numbers, so the retained
-	 * descriptors cannot change identity from here on. Recheck each one
-	 * before reading guest requests. A mismatch means a pre-lock Mesa thread
-	 * swapped a descriptor during the scan; fail closed instead of serving
-	 * with a grant bound to the wrong file.
+	 * Retain proc_fd_dir until worker exit. The installed filter denies
+	 * close on its slot, so the directory remains pinned while the worker
+	 * serves guest requests.
 	 */
-	for (size_t i = 0; i < drm_count; i++) {
-		struct stat retained;
-		if (fstat(drm_fds[i], &retained) != 0 ||
-		    !S_ISCHR(retained.st_mode) ||
-		    retained.st_rdev != target_rdev) {
-			snprintf(err, err_len,
-			         "render node descriptor %d changed identity after confinement",
-			         drm_fds[i]);
-			return -1;
-		}
-	}
-	if (control_fd >= 0) {
-		struct stat retained;
-		if (fstat(control_fd, &retained) != 0 || !S_ISSOCK(retained.st_mode) ||
-		    retained.st_dev != control.st_dev || retained.st_ino != control.st_ino) {
-			snprintf(err, err_len, "serving socket descriptor %d changed identity after confinement", control_fd);
-			return -1;
-		}
-	}
-
-	return 0;
+	return confine_recheck_fd_policy(&policy, target_rdev,
+	                                 control.st_dev, control.st_ino,
+	                                 proc_dir.st_dev, proc_dir.st_ino,
+	                                 err, err_len);
 }

@@ -44,18 +44,26 @@ build/gpu/gvx-gpu-renderer/bin/gvx-gpu-renderer --selftest --mode=virgl
 
 ## Linux Build Dependencies (Descriptive Module)
 
-The Linux worker is a C11 program built with Meson and Ninja. It uses the system pkg-config modules below; the verified host was Debian 13 on `linux/amd64`.
+The Linux worker is a C11 program built with Meson and Ninja. It uses the system pkg-config modules below; the verified host was Debian 13 on `linux/amd64` with glibc 2.41.
 
 | Requirement | pkg-config module | Debian/Ubuntu package | Notes |
 | :--- | :--- | :--- | :--- |
+| C library | not a module | `libc6-dev` | glibc only. `src/confine.h` rejects musl and other libcs at compile time because the thread-creation filter matches glibc's `clone` flags; musl uses `CLONE_DETACHED` and is not verified. |
 | EGL | `egl` | `libegl-dev` | Creates the platform GL contexts through EGL. |
 | GBM | `gbm` | `libgbm-dev` | Allocates render buffers for the EGL/GBM backend. |
 | libepoxy | `epoxy` | `libepoxy-dev` | Loads OpenGL and EGL function pointers. |
-| libdrm | `libdrm`, `libdrm_amdgpu` | `libdrm-dev` | Auto-detected by the `virglrenderer` subproject; present in the verified build. |
+| libdrm | `libdrm`, `libdrm_amdgpu` | `libdrm-dev` | Auto-detected by the `virglrenderer` subproject; present in the verified build. The GPU-free confinement test does not include a DRM header. |
 | Python YAML | `python3` with PyYAML | `python3-yaml` | `virglrenderer` configure-time module check. |
 | Build tools | not a module | `meson`, `ninja-build`, `pkg-config`, `gcc` | Meson, Ninja, pkg-config, and the C11 compiler. |
 
-The worker directly declares `egl`, `gbm`, `epoxy`, and `threads` in `meson.build`. The `threads` dependency is part of libc and needs no separate package. The pinned `virglrenderer` subproject sets `venus=false`, `vrend=true`, and empty `platforms=`. It builds only the VirGL renderer, with Venus, video, and the EGL/GLX winsys disabled. The apt line installs build dependencies, not a worker package.
+The worker directly declares `egl`, `gbm`, `epoxy`, and `threads` in `meson.build`. The `threads` dependency is part of glibc and needs no separate package. The pinned `virglrenderer` subproject sets `venus=false`, `vrend=true`, and empty `platforms=`. It builds only the VirGL renderer, with Venus, video, and the EGL/GLX winsys disabled. The apt line installs build dependencies, not a worker package.
+
+## Linux Render Node and Confinement Policy (Descriptive Module)
+
+The worker opens exactly one DRM render node, `/dev/dri/renderD128` by default or the `GVX_GPU_RENDER_NODE` path. Initialization and serving are separate checks:
+
+- During initialization, EGL/GBM and the loaded GL driver may open the selected render node and non-DRM driver files. After the probe context closes, the worker scans `/proc/self/fd` and fails startup if any other DRM or accel character device remains, including a primary card node, control node, other render node (DRM major 226), or accel node (major 261). This check runs before seccomp and returns `GVX_GPU_EXIT_INIT` on failure.
+- Before serving, `confine_apply` validates the selected render node, repeats the descriptor scan, and installs the default-deny seccomp filter with TSYNC. The filter allows DRM ioctls only on descriptors to the selected render node enumerated before TSYNC. It also pins those slots, the inherited serving socket, and the pre-opened `/proc/self/fd` directory against close or replacement. Other rules deny new file opens, sockets, execution, and forks; permit threads; and disable core dumps and dumpability. `getdents64` is allowed only on the pinned directory descriptor number. A post-TSYNC recheck verifies the directory, retained descriptor, and socket identities. It then re-enumerates `/proc/self/fd` through the pinned directory and rejects any unexpected DRM or accel descriptor. The worker retains that directory descriptor until exit. Failure at this stage returns `GVX_GPU_EXIT_CONFINE`.
 
 ## Linux Build and Verification (Procedural Module)
 
@@ -73,7 +81,7 @@ The Linux worker builds from a pinned `virglrenderer` checkout in Meson's `subpr
 ```bash
 # 1. Build dependencies (Debian/Ubuntu package names).
 sudo apt-get install --no-install-recommends \
-  meson ninja-build pkg-config gcc python3-yaml \
+  meson ninja-build pkg-config gcc libc6-dev python3-yaml \
   libegl-dev libgbm-dev libepoxy-dev libdrm-dev
 ```
 
@@ -104,7 +112,7 @@ The executable is `build/linux/gvx-gpu-renderer`. Meson 1.3 or newer is required
 meson test -C build/linux
 ```
 
-The `confine-linux-seccomp` test prints `1/1 confine-linux-seccomp OK` and `Ok: 1`. The worker's own `--selftest` opens the EGL/GBM render node and fails on a host without `/dev/dri/renderD128`, so it is not a hardware-free check.
+The `confine-linux-seccomp` test prints `1/1 confine-linux-seccomp OK` and `Ok: 1`. It covers the DRM/primary/accel descriptor classification, the production dumpability helper in a child process, post-initialization validation rejection, and the production post-filter recheck under the installed filter with a `/dev/null` stand-in. It also verifies that `getdents64` is denied on an unrelated directory descriptor and that the pinned directory descriptor rejects close and replacement. The test needs glibc and no graphics development headers beyond libc. The worker's own `--selftest` opens the EGL/GBM render node and fails on a host without `/dev/dri/renderD128`, so it is not a hardware-free check.
 
 ```bash
 # 5. Wire an ext_gpu rungvx to the locally built worker.

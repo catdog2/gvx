@@ -28,6 +28,52 @@ import (
 	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
 )
 
+func TestPinnedSocketDrainsUnreadRights(t *testing.T) {
+	sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(sockets[1])
+	file := os.NewFile(uintptr(sockets[0]), "renderer-socket")
+	conn, err := net.FileConn(file)
+	_ = file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	raw, err := conn.(*net.UnixConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{raw: raw}
+	if !c.PinForLockdown() {
+		t.Fatal("could not pin renderer socket")
+	}
+
+	var pipe [2]int
+	if err := unix.Pipe2(pipe[:], unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(pipe[1])
+	_, sendErr := unix.SendmsgN(sockets[1], []byte{1}, unix.UnixRights(pipe[0]), nil, 0)
+	_ = unix.Close(pipe[0])
+	if sendErr != nil {
+		t.Fatal(sendErr)
+	}
+	c.shutdownRendererSocket()
+	writeEnd := []unix.PollFd{{Fd: int32(pipe[1])}}
+	if n, err := unix.Poll(writeEnd, 0); n != 0 || err != nil {
+		t.Fatalf("before drain: poll = %d, %v; want a queued reader", n, err)
+	}
+	c.drainPinnedRendererSocket()
+	if n, err := unix.Poll(writeEnd, 0); n != 1 || err != nil || writeEnd[0].Revents&unix.POLLERR == 0 {
+		t.Fatalf("after drain: poll = %d, %v, events %#x; want no readers", n, err, writeEnd[0].Revents)
+	}
+	if c.RecvMsgFD() < 0 {
+		t.Fatal("drain closed the reserved socket")
+	}
+}
+
 func TestRendererSocketPinLifecycle(t *testing.T) {
 	t.Run("loss after pin retains disconnected socket until close", func(t *testing.T) {
 		c, peer, _, _ := newWireTestClient(t, time.Second)
