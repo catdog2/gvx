@@ -121,6 +121,18 @@ func g3IsHardwareVirglRenderer(goos, renderer string) bool {
 	}
 }
 
+// g3RunOutput returns the guest standard output and the tail of the Sentry log
+// for failure diagnostics.
+func g3RunOutput(res gpuRunResult) string {
+	logTail := ""
+	if data, err := os.ReadFile(res.log); err != nil {
+		logTail = fmt.Sprintf("read log: %v", err)
+	} else {
+		logTail = tail(string(data), 40)
+	}
+	return fmt.Sprintf("stdout:\n%s\nlog %s tail:\n%s", res.stdout, res.log, logTail)
+}
+
 // runG3 runs g3.sh once and returns its GVX-G3 and GVX-GL values.
 func runG3(t *testing.T, art, name, mode, expect string) (g3, gl map[string]string, outDir string, res gpuRunResult) {
 	t.Helper()
@@ -217,6 +229,9 @@ func TestE2EGateGPUOpenGL(t *testing.T) {
 		rec.Control = g3
 		control = g3
 		rec.KD1["control"] = scanGPULog(t, res.log).KD1
+		if res.code != 0 {
+			fail(t, "control guest exited %d, want 0; %s", res.code, g3RunOutput(res))
+		}
 		if !strings.Contains(res.stdout, "GVX-G3 step=apt") {
 			fail(t, "control guest did not start (rungv exit %d): %s", res.code, rungvError(res.log))
 			t.FailNow()
@@ -253,12 +268,15 @@ func TestE2EGateGPUOpenGL(t *testing.T) {
 		for _, r := range scan.Refused {
 			t.Logf("refused ioctl: %s nr %s cmd %s: %s (files %d)", r.Name, r.Nr, r.Cmd, r.Error, r.Files)
 		}
+		if res.code != 0 {
+			fail(t, "virgl guest exited %d, want 0; %s", res.code, g3RunOutput(res))
+		}
 		if !strings.Contains(res.stdout, "GVX-G3 step=apt") {
 			fail(t, "virgl guest did not start (rungv exit %d): %s", res.code, rungvError(res.log))
 			t.FailNow()
 		}
 		if !strings.Contains(res.stdout, "GVX-G3 done") {
-			fail(t, "g3.sh did not finish (rungv exit %d); stdout:\n%s", res.code, res.stdout)
+			fail(t, "g3.sh did not finish (rungv exit %d); %s", res.code, g3RunOutput(res))
 		}
 		virgl, virglGL, virglOut = g3, gl, out
 	})
@@ -346,6 +364,30 @@ Device platform:
 Device #0:
 OpenGL ES profile renderer: device-should-not-appear
 `
+
+// TestG3FailureDiagnosticsIncludeStdoutAndLogTail verifies that g3RunOutput
+// keeps the guest output and the end of the Sentry log for a failed run.
+func TestG3FailureDiagnosticsIncludeStdoutAndLogTail(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "sentry.log")
+	var log strings.Builder
+	for i := range 50 {
+		log.WriteString(fmt.Sprintf("log line %d\n", i))
+	}
+	if err := os.WriteFile(logPath, []byte(log.String()), 0o644); err != nil {
+		t.Fatalf("write %s: %v", logPath, err)
+	}
+	got := g3RunOutput(gpuRunResult{code: 1, stdout: "GVX-G3 done\n", log: logPath})
+	for _, want := range []string{
+		"GVX-G3 done",
+		"log " + logPath,
+		"log line 49",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("g3RunOutput() = %q, want substring %q", got, want)
+		}
+	}
+}
 
 // TestParseEGLInfoSurfaceless verifies that parseEGLInfo extracts only keys
 // from the Surfaceless platform section and ignores GBM and Device sections.
