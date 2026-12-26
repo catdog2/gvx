@@ -360,6 +360,46 @@ func TestReadRejectsDescriptorOnPayloadWithoutLeak(t *testing.T) {
 	}
 }
 
+func TestReadRejectsDescriptorAfterHeaderByteZero(t *testing.T) {
+	c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
+	leaks := newFDLeakCheck(t)
+	leaks.trackClient(c, peerFD)
+
+	// Send the first header bytes without a descriptor, then attach the
+	// descriptor to the remaining bytes. The descriptor is therefore sent
+	// after byte 0 of the header.
+	hdr := gpuproto.AppendHeader(nil, gpuproto.Header{
+		Magic:  gpuproto.Magic,
+		Op:     gpuproto.OpBlobCreate,
+		Flags:  gpuproto.FlagReply | gpuproto.FlagFD,
+		Seq:    1,
+		CtxID:  1,
+		Status: gpuproto.StatusOK,
+	})
+	if _, err := unix.Write(peerFD, hdr[:12]); err != nil {
+		cleanup()
+		t.Fatalf("Write first 12 header bytes: %v", err)
+	}
+	sendFDs, closeSendFDs := openPassableFDs(t, 1)
+	leaks.track("sent SCM_RIGHTS descriptor", sendFDs...)
+	if err := unix.Sendmsg(peerFD, hdr[12:], unix.UnixRights(sendFDs...), nil, 0); err != nil {
+		closeSendFDs()
+		cleanup()
+		t.Fatalf("Sendmsg tail header bytes with fd: %v", err)
+	}
+	closeSendFDs()
+
+	// The client reads byte 0 in its own recvmsg. The later descriptor
+	// reaches a read with got > 0 and is rejected on both Linux and Darwin,
+	// even when the stream coalesces the two sends.
+	err := waitRendererLost(t, sink)
+	if !strings.Contains(err.Error(), "after byte 0") {
+		t.Fatalf("RendererLost error = %v, want descriptor-after-byte-0 protocol error", err)
+	}
+	cleanup()
+	leaks.assertAllClosed()
+}
+
 func TestReadRejectsFlagFDMismatchWithoutLeak(t *testing.T) {
 	t.Run("FlagFD set without descriptor", func(t *testing.T) {
 		c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)

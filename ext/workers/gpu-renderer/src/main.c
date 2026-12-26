@@ -340,7 +340,13 @@ int main(int argc, char **argv)
 	}
 
 	err[0] = '\0';
-	if (confine_apply(b.lib_dir, err, sizeof(err)) != 0) {
+#if defined(__linux__)
+	int confine_result = confine_apply(gl_cgl_linux_drm_fd(), selftest ? -1 : GVX_GPU_SOCKET_FD,
+	                                   err, sizeof(err));
+#else
+	int confine_result = confine_apply(b.lib_dir, err, sizeof(err));
+#endif
+	if (confine_result != 0) {
 		fprintf(stderr, "gvx-gpu-renderer: confinement failed: %s\n", err);
 		return GVX_GPU_EXIT_CONFINE;
 	}

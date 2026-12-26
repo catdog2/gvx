@@ -24,9 +24,10 @@
  *       ext/workers/gpu-renderer/selftest/confine_linux_test.c \
  *       -o confine_linux_test -lpthread && ./confine_linux_test
  *
- * Runs unprivileged: confine_apply() sets PR_SET_NO_NEW_PRIVS and installs the
- * real worker_filter with TSYNC. Denied calls return EPERM/EACCES (not kill), so
- * the test continues. The inherited control socket is fixed at GVX_GPU_SOCKET_FD.
+ * Runs unprivileged: confine_install_fd_policy() sets PR_SET_NO_NEW_PRIVS and
+ * installs the real dynamic worker filter with TSYNC for an explicit
+ * prevalidated fd set. Denied calls return EPERM/EACCES (not kill), so the test
+ * continues. The inherited control socket is fixed at GVX_GPU_SOCKET_FD.
  */
 
 #define _GNU_SOURCE
@@ -34,12 +35,14 @@
 #include "src/confine.h"
 #include "gvx_gpu_protocol.h"
 
+#include <drm/drm.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -123,7 +126,7 @@ fail:
 struct pre_args { int go_fd; int result_fd; };
 struct pre_result { int open_rc; int open_errno; };
 
-/* Blocks until released after confine_apply, then open()s; TSYNC must deny it. */
+/* Blocks until released after the filter installs, then open()s; TSYNC denies it. */
 static void *preexisting_thread(void *arg)
 {
 	const struct pre_args *a = arg;
@@ -165,6 +168,19 @@ int main(void)
 		return 1;
 	}
 
+	/*
+	 * GPU-free prevalidated fds. Both open the same non-DRM file, so the
+	 * contrast below proves the grant is bound to the exact descriptor
+	 * number rather than the underlying file. They must exist before the
+	 * filter installs because open() is denied afterward.
+	 */
+	int drm_standin = open("/dev/null", O_RDWR);
+	int normal_fd = open("/dev/null", O_RDWR);
+	if (drm_standin < 0 || normal_fd < 0) {
+		printf("FATAL open standin: %s\n", strerror(errno));
+		return 1;
+	}
+
 	/* A pthread that already exists when the TSYNC filter is installed. */
 	struct pre_args pre = { go_pipe[0], res_pipe[1] };
 	pthread_t pre_tid;
@@ -174,10 +190,21 @@ int main(void)
 		return 1;
 	}
 
-	/* Install the real worker filter, synchronizing every thread. */
+	/*
+	 * Install the real dynamic worker filter through the factored
+	 * prevalidated boundary, synchronizing every thread. drm_standin is the
+	 * sole authorized DRM node descriptor; fd 3 is the pinned serving socket.
+	 */
+	int drm_fds[1] = { drm_standin };
+	struct confine_fd_policy policy = {
+		.drm_fds = drm_fds,
+		.drm_fd_count = 1,
+		.control_fd = GVX_GPU_SOCKET_FD,
+	};
 	char err[256] = {0};
-	if (confine_apply(NULL, err, sizeof(err)) != 0) {
-		printf("FATAL confine_apply: %s\n", err[0] != '\0' ? err : "unknown error");
+	if (confine_install_fd_policy(&policy, err, sizeof(err)) != 0) {
+		printf("FATAL confine_install_fd_policy: %s\n",
+		       err[0] != '\0' ? err : "unknown error");
 		return 1;
 	}
 
@@ -276,6 +303,52 @@ int main(void)
 	errno = 0;
 	ssize_t sent_other = sendmsg(peer_fd, &msg, 0);
 	check_denied("deny-sendmsg-noncontrol-fd", sent_other, errno);
+
+	/* --- design-1-2: exact DRM fd scoping and close pinning --- */
+
+	/*
+	 * A DRM-class ioctl on the designated protected fd passes the filter and
+	 * reaches the kernel. The stand-in is not a DRM device, so the kernel
+	 * answers ENOTTY rather than seccomp EPERM.
+	 */
+	struct drm_version ver;
+	memset(&ver, 0, sizeof(ver));
+	errno = 0;
+	int io_designated = ioctl(drm_standin, DRM_IOCTL_VERSION, &ver);
+	check("drm-ioctl-designated-fd-enotty",
+	      io_designated < 0 && errno == ENOTTY);
+
+	/*
+	 * The identical DRM request on an unrelated, unlisted descriptor is
+	 * stopped by the filter with EPERM and never reaches the kernel.
+	 */
+	errno = 0;
+	int io_unrelated = ioctl(normal_fd, DRM_IOCTL_VERSION, &ver);
+	check_denied("drm-ioctl-unrelated-fd-eperm", io_unrelated, errno);
+
+	/* close() on a protected descriptor is denied with EPERM. */
+	errno = 0;
+	int close_protected = close(drm_standin);
+	check_denied("deny-close-protected-drm-fd", close_protected, errno);
+
+	/* The denied close did not release the slot: the fd is still open. */
+	errno = 0;
+	int io_retained = ioctl(drm_standin, DRM_IOCTL_VERSION, &ver);
+	check("protected-fd-retained-after-denied-close",
+	      io_retained < 0 && errno == ENOTTY);
+
+	/* close() on an ordinary unprotected descriptor is allowed. */
+	errno = 0;
+	int close_normal = close(normal_fd);
+	check("allow-close-normal-fd", close_normal == 0);
+
+	/*
+	 * The serving socket slot 3 is pinned: close(3) is denied so the number
+	 * cannot be freed and reused while the sendmsg grant is bound to it.
+	 */
+	errno = 0;
+	int close_control = close(GVX_GPU_SOCKET_FD);
+	check_denied("deny-close-control-socket-pinned", close_control, errno);
 
 	close(go_pipe[0]); close(go_pipe[1]);
 	close(res_pipe[0]); close(res_pipe[1]);

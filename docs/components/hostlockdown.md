@@ -79,6 +79,8 @@ Because `pkg/hostlockdown` forbids importing Sentry packages, `pkg/gvx` builds t
 3. Append `EPERM` rules for `execve`, `execveat`, `clone`, `openat`, and `socket` so embedders receive Go errors instead of `SIGSYS`.
 4. Install the seccomp filter across all threads (`SECCOMP_FILTER_FLAG_TSYNC`) and run containment probes.
 
+The filter rejects `close` and descriptor replacement on slots granted by `RecvMsgFDs`. Those slots stay reserved until process exit, even after the socket is shut down.
+
 On `linux/amd64` `!cgo` builds with `kvm`, `applyHostLockdown` pre-opens `/proc/self/maps` before Landlock and splices KVM's `SYS_MMAP` trap rule into the filter. After `TSYNC`, it maps live host VMAs from that descriptor into KVM. In cgo builds, threads unregister `rseq` across `fork` (`rseq_xplat.go`) so child stubs avoid unmap faults. On Android, `pkg/hostlockdown` gates on `runtime.GOOS == "android"`, skips Landlock syscalls trapped with `SIGSYS`, and relies on per-UID SELinux domains.
 
 `ProbeLandlockABI()` queries and caches the Landlock ABI version before `Apply()` installs `seccomp`. When Landlock is unavailable (`ENOSYS`, `EOPNOTSUPP`, or `EPERM`), sandboxes without host bind mounts still enforce `seccomp`. Boot-time `-v` or `--mount` host binds fail unless the caller uses a named `ext4lite` volume, passes `--allow-bind-attach`, or passes `-lockdown=false`.

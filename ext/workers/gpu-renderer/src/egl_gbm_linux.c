@@ -254,6 +254,16 @@ const char *gl_cgl_renderer(void)
 }
 
 /*
+ * Exposes the validated selected render-node fd to the Linux confinement
+ * layer. gl_cgl_init opens and validates it as a DRM render node before any
+ * seccomp filter is installed; the fd stays open for the process lifetime.
+ */
+int gl_cgl_linux_drm_fd(void)
+{
+	return g_drm_fd;
+}
+
+/*
  * Creates an EGL context for virglrenderer. The first non-shared context
  * becomes the root share context; shared sub-contexts share with it. The
  * requested version and profile are passed to EGL; a failed creation returns

@@ -34,7 +34,7 @@
 /* Real paths of the bundle that holds this executable. */
 struct bundle {
 	char root[PATH_MAX];    /* <root>/bin/gvx-gpu-renderer */
-	char lib_dir[PATH_MAX]; /* <root>/lib; ignored by Linux confine_apply */
+	char lib_dir[PATH_MAX]; /* <root>/lib */
 #if defined(__APPLE__)
 	void *vulkan;           /* dlopen handle of libvulkan.dylib; never closed */
 	PFN_vkGetInstanceProcAddr get_instance_proc_addr;
@@ -199,6 +199,16 @@ int gl_cgl_init(char *err, size_t err_len);
 
 /* Returns GL_RENDERER of the probe context, or "" before gl_cgl_init. */
 const char *gl_cgl_renderer(void);
+
+#if defined(__linux__)
+/*
+ * Returns the selected and validated DRM render-node descriptor opened by
+ * gl_cgl_init, or -1 before initialization. The Linux seccomp policy uses it
+ * to bind DRM ioctl grants to the selected device. Defined in egl_gbm_linux.c;
+ * the GPU-free confinement selftest links without that translation unit.
+ */
+int gl_cgl_linux_drm_fd(void);
+#endif
 
 /* vrend GL callbacks (struct virgl_renderer_callbacks v4). */
 virgl_renderer_gl_context gl_cgl_create_context(void *cookie,

@@ -19,13 +19,31 @@
 
 #include <stddef.h>
 
+#if defined(__linux__)
+/* Installs confinement after EGL initialization. Pass -1 for no serving socket. */
+int confine_apply(int render_fd, int control_fd, char *err, size_t err_len);
 /*
- * Applies the host OS confinement profile and resource limits after renderer
- * initialization and before guest requests are read. On macOS bundle_dir is
- * the real path of the readable bundle directory used by the Seatbelt
- * profile. The Linux seccomp confinement ignores bundle_dir. Writes one line
- * to err and returns -1 on failure; a failure exits the renderer.
+ * Factored Linux seccomp boundary for an already-validated descriptor set.
+ *
+ * drm_fds[drm_fd_count] lists the exact descriptor numbers authorized for
+ * DRM-class ioctls and protected from close. control_fd, when not -1, is the
+ * inherited serving socket: sendmsg is allowed only on that number and close
+ * on it is denied so the slot cannot be freed and reused while the grant is
+ * active. Production confine_apply enumerates the selected render node's
+ * descriptors and calls this; the GPU-free selftest calls it directly with
+ * prevalidated stand-in fds. Returns 0 or -1 with a message in err.
  */
+struct confine_fd_policy {
+	const int *drm_fds;
+	size_t drm_fd_count;
+	int control_fd;
+};
+
+int confine_install_fd_policy(const struct confine_fd_policy *policy,
+                              char *err, size_t err_len);
+#else
+/* Applies Seatbelt to the initialized renderer before it reads guest requests. */
 int confine_apply(const char *bundle_dir, char *err, size_t err_len);
+#endif
 
 #endif

@@ -28,7 +28,7 @@ import (
 )
 
 // SPIVersion increments when an exported Extension SPI contract changes.
-const SPIVersion = 2
+const SPIVersion = 3
 
 var (
 	// ErrLockdownActive reports that host lockdown is already active in this
@@ -63,7 +63,9 @@ const (
 type ExtensionLockdown struct {
 	// RecvMsgFDs lists pre-opened socketpair file descriptors on which the
 	// extension receives ancillary descriptors via recvmsg(2) on Linux. Core
-	// pins SYS_RECVMSG to each listed FD and never allows SYS_SENDMSG.
+	// pins SYS_RECVMSG to each listed FD. Keep each socket open until the
+	// extension closes. After lockdown, disconnect sockets with shutdown;
+	// seccomp reserves their descriptor numbers until process exit.
 	RecvMsgFDs []int
 
 	// HostDevices lists the host character devices that the extension opens
@@ -166,6 +168,7 @@ type ValidationEnv struct {
 type PreLockdownEnv struct {
 	PlatformName     string // "hvf", "whpx", "kvm", or "systrap"
 	HostMappingAlign uint64 // 16384 on hvf and 16K Linux; 4096 on whpx, 4K Linux, winsystrap
+	HostBlockSize    uint64 // resolved backend host block size; 0 when the platform maps single guest pages
 	HostRAMBytes     uint64
 	SharedMemory     *shm.Importer
 	SpawnHelper      func(ctx context.Context, spec HelperSpec) (*HelperProcess, error)

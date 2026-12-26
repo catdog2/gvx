@@ -320,6 +320,7 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 	}
 	hostRAM, _ := hostMemory()
 	align := hostMappingAlignForPlatform(s.platName)
+	hostBlockSize := platformHostBlockSize(s.plat)
 	s.shmImporter = shm.NewImporter(shm.Options{
 		PlatformName:     s.platName,
 		HostMappingAlign: align,
@@ -337,6 +338,7 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 		env := PreLockdownEnv{
 			PlatformName:     s.platName,
 			HostMappingAlign: align,
+			HostBlockSize:    hostBlockSize,
 			HostRAMBytes:     hostRAM,
 			SharedMemory:     s.shmImporter,
 			SpawnHelper: func(hctx context.Context, spec HelperSpec) (*HelperProcess, error) {

@@ -20,10 +20,55 @@ import (
 	"testing"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/bpf"
 	"z.gfire.dev/gvx/pkg/seccomp"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/runsc/boot/filter/config"
 )
+
+func TestExtensionSocketSlotProtection(t *testing.T) {
+	const slot = 7
+	opt := config.Options{Platform: platform.StaticSeccompInfo{PlatformName: "test", Filters: seccomp.NewSyscallRules()}}
+	rules, deny := config.Rules(opt)
+	rules.Merge(extensionSeccompRules([]int{slot}))
+	program := buildSyscallFilterProgram(rules, deny, seccomp.RuleSet{}, config.SeccompOptions(opt), slot)
+	insns, _, err := program.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := bpf.Compile(insns, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	arch := testAuditArch(t)
+	denied := linux.SECCOMP_RET_ERRNO.WithReturnCode(uint16(unix.EPERM))
+	for _, tc := range []struct {
+		name string
+		nr   int32
+		args [6]uint64
+		want linux.BPFAction
+	}{
+		{"close protected", unix.SYS_CLOSE, [6]uint64{slot}, denied},
+		{"close protected int argument", unix.SYS_CLOSE, [6]uint64{1<<32 | slot}, denied},
+		{"close ordinary", unix.SYS_CLOSE, [6]uint64{slot + 1}, linux.SECCOMP_RET_ALLOW},
+		{"replace protected", unix.SYS_DUP3, [6]uint64{slot + 1, slot, unix.O_CLOEXEC}, denied},
+		{"replace protected int argument", unix.SYS_DUP3, [6]uint64{slot + 1, 1<<32 | slot, unix.O_CLOEXEC}, denied},
+		{"duplicate to ordinary", unix.SYS_DUP3, [6]uint64{slot, slot + 1, unix.O_CLOEXEC}, linux.SECCOMP_RET_ALLOW},
+		{"receive protected", unix.SYS_RECVMSG, [6]uint64{slot}, linux.SECCOMP_RET_ALLOW},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := linux.SeccompData{Nr: tc.nr, Arch: arch, Args: tc.args}
+			buf := make([]byte, data.SizeBytes())
+			data.MarshalUnsafe(buf)
+			got, err := bpf.Exec[bpf.NativeEndian](compiled, buf)
+			if err != nil || linux.BPFAction(got) != tc.want {
+				t.Fatalf("filter result = %#x, %v; want %#x", got, err, tc.want)
+			}
+		})
+	}
+}
 
 func TestExtensionSeccompRulesPinRecvMsgAndForbidSendMsg(t *testing.T) {
 	rules := extensionSeccompRules([]int{7, 11})

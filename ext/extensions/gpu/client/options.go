@@ -86,9 +86,11 @@ type Options struct {
 	// adding a command-line flag, enabling test-only ops such as TEST_CONFINE.
 	// Tests only.
 	TestOps bool
-	// Mode selects the command stream of the renderer. Zero selects
-	// gpuproto.ModeVenus. Start passes it as gpuproto.ArgMode and verifies that
-	// the HELLO reply confirms it.
+	// Mode selects the command stream of the renderer. Zero selects the
+	// platform default from defaultClientMode: VirGL on Linux, where the
+	// worker serves VirGL only, and the portable Venus default on the other
+	// transports. Start passes it as gpuproto.ArgMode and verifies that the
+	// HELLO reply confirms it.
 	Mode gpuproto.Mode
 	// SpawnHelper launches the renderer through the sandbox
 	// PreLockdownEnv.SpawnHelper hook so core tracks and reaps the worker. On
@@ -109,7 +111,7 @@ func (o Options) withDefaults() Options {
 		o.SubmitTimeout = DefaultSubmitTimeout
 	}
 	if o.Mode == 0 {
-		o.Mode = gpuproto.ModeVenus
+		o.Mode = defaultClientMode()
 	}
 	return o
 }

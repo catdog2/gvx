@@ -271,6 +271,23 @@ func requireBackend(mode Mode, name string) error {
 	return fmt.Errorf("%w: GPU mode %s requires the hvf, whpx, kvm, or systrap backend, got %q", gvx.ErrPlatformUnavailable, mode, name)
 }
 
+// rejectSystrapSubBlockBlobs fails closed when systrap maps guest memory in
+// host blocks larger than a guest page. On a 16 KiB host, or when
+// GVX_SYSTRAP_SUBBLOCKS=1 forces the layer on a 4 KiB host, an imported renderer
+// buffer takes the composite copy path. The separate renderer worker writes
+// the source memfd, and systrap refreshes the private composite page only at a
+// guest resume. A guest running continuously in the stub reaches no resume, so
+// it reads the stale composite copy; the direct mapping has no copy and stays
+// coherent. A zero block size means ordinary 4 KiB systrap and is allowed, and
+// the systrap name gate keeps kvm and every other backend out. The check runs
+// before the renderer worker is located or spawned.
+func rejectSystrapSubBlockBlobs(platformName string, hostBlockSize uint64) error {
+	if platformName == string(gvx.PlatformSystrap) && hostBlockSize != 0 {
+		return fmt.Errorf("%w: GPU virgl on systrap is unavailable with %d-byte host blocks: the external renderer worker writes imported buffers through private composite pages that systrap refreshes only at guest resume, so a continuously running guest can read stale renderer data; use the kvm backend or a 4 KiB host without GVX_SYSTRAP_SUBBLOCKS=1", gvx.ErrPlatformUnavailable, hostBlockSize)
+	}
+	return nil
+}
+
 // OpenPreLockdown implements gvx.Extension.OpenPreLockdown. It locates and
 // launches gvx-gpu-renderer before hostlockdown.Apply runs.
 func (e *Extension) OpenPreLockdown(ctx context.Context, env gvx.PreLockdownEnv) (gvx.BoundExtension, error) {
@@ -283,6 +300,9 @@ func (e *Extension) OpenPreLockdown(ctx context.Context, env gvx.PreLockdownEnv)
 		return nil, err
 	}
 	if err := requireBackend(mode, env.PlatformName); err != nil {
+		return nil, err
+	}
+	if err := rejectSystrapSubBlockBlobs(env.PlatformName, env.HostBlockSize); err != nil {
 		return nil, err
 	}
 	path, err := gpurender.Locate(e.opts.RendererPath)

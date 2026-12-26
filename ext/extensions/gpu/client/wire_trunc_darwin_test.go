@@ -17,19 +17,15 @@
 package gpurender
 
 import (
-	"strings"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
-	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
 )
 
 // This file holds wire edge cases that rely on XNU-specific descriptor
-// externalization or stream arrival timing. Linux delivers SCM_RIGHTS
-// coherently with the sending message and coalesces the split writes used
-// here, so the same malformed arrival is not reproducible there; the shared
-// wire_posix_test.go covers the portable rejection paths.
+// externalization. The truncated SCM_RIGHTS header layout below is specific
+// to XNU MSG_CTRUNC recovery. Portable descriptor rejection paths, including
+// byte-zero placement, live in the shared wire_posix_test.go.
 
 // TestExtractAndCloexecFDsRecoversTruncatedRights exercises the XNU-specific
 // MSG_CTRUNC recovery: XNU can externalize descriptor numbers past the
@@ -80,44 +76,4 @@ func TestExtractAndCloexecFDsRecoversTruncatedRights(t *testing.T) {
 			t.Fatalf("fd %d missing FD_CLOEXEC after recovery", f)
 		}
 	}
-}
-
-// TestReadRejectsDescriptorAfterHeaderByteZero sends the first header bytes
-// without a descriptor and the descriptor with the remaining bytes, so the
-// descriptor arrives after byte 0. On XNU the first recvmsg returns the initial
-// write before the descriptor-bearing sendmsg; on Linux the stream coalesces
-// the two sends and delivers the descriptor with the first read, so this
-// split-send timing is darwin-only.
-func TestReadRejectsDescriptorAfterHeaderByteZero(t *testing.T) {
-	c, peerFD, sink, cleanup := newWireTestClient(t, 2*time.Second)
-	leaks := newFDLeakCheck(t)
-	leaks.trackClient(c, peerFD)
-
-	hdr := gpuproto.AppendHeader(nil, gpuproto.Header{
-		Magic:  gpuproto.Magic,
-		Op:     gpuproto.OpBlobCreate,
-		Flags:  gpuproto.FlagReply | gpuproto.FlagFD,
-		Seq:    1,
-		CtxID:  1,
-		Status: gpuproto.StatusOK,
-	})
-	if _, err := unix.Write(peerFD, hdr[:12]); err != nil {
-		cleanup()
-		t.Fatalf("Write first 12 header bytes: %v", err)
-	}
-	sendFDs, closeSendFDs := openPassableFDs(t, 1)
-	leaks.track("sent SCM_RIGHTS descriptor", sendFDs...)
-	if err := unix.Sendmsg(peerFD, hdr[12:], unix.UnixRights(sendFDs...), nil, 0); err != nil {
-		closeSendFDs()
-		cleanup()
-		t.Fatalf("Sendmsg tail header bytes with fd: %v", err)
-	}
-	closeSendFDs()
-
-	err := waitRendererLost(t, sink)
-	if !strings.Contains(err.Error(), "after byte 0") {
-		t.Fatalf("RendererLost error = %v, want descriptor-after-byte-0 protocol error", err)
-	}
-	cleanup()
-	leaks.assertAllClosed()
 }

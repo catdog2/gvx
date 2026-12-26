@@ -176,7 +176,7 @@ Verbose output (`rungvx version -V`) appends deterministic key-value lines:
 compiler: gc
 buildmode: exe
 trimpath: true
-spi: 2
+spi: 3
 extension gpu: modes=venus,virgl
 ```
 
@@ -199,7 +199,11 @@ package gvx
 // SPIVersion increments when an exported Extension SPI contract changes.
 // Version 2 added ExtensionLockdown.HostDevices, ExtensionLockdown.DeviceFilters,
 // and KernelEnv.HostDevDirFD.
-const SPIVersion = 2
+// Version 3 changed the RecvMsgFDs grant: after lockdown core reserves each
+// descriptor number for process life and rejects close and descriptor
+// replacement on it; the extension disconnects the socket with shutdown(2)
+// instead of releasing it.
+const SPIVersion = 3
 
 // Extension configures an optional host-backed capability for one Sandbox.
 // Implementations must be immutable and safe to reuse across Sandboxes.
@@ -314,7 +318,7 @@ Extensions never supply raw BPF programs or raw Seatbelt SBPL text. Core owns ev
 | Host OS | Core Mechanism | Security Constraint |
 | :--- | :--- | :--- |
 | **Linux device grants (`pkg/gvx/extension_devices.go`, `pkg/gvx/extension_devices_linux.go`)** | `ExtensionLockdown.HostDevices` lists absolute, clean paths below `/dev`. Core pins one `O_PATH` `/dev` descriptor per process, passes it as `KernelEnv.HostDevDirFD`, grants Landlock `READ_FILE`, `WRITE_FILE`, and `IOCTL_DEV` on exactly those paths, and allows `openat(2)` relative to that descriptor only. `ExtensionLockdown.DeviceFilters` names core-owned seccomp rule sets: `nvproxy` or `nvproxy:<caps>` enables the nvproxy ioctl, `mmap`, `mremap`, and `madvise` rules. | Core refuses device grants under lockdown unless Landlock ABI v5 or later is enforced (or ABI v4 with `Config.DeviceLandlockV4`, which warns that the allowed ioctls also reach device nodes inside mounted host directories), so a kernel without Landlock, an older ABI, Android, and `AllowBindAttach` fail. Unknown filter names fail, and `nvproxy` fails in builds without `-tags nvproxy`. Core never closes the pinned descriptor, because the seccomp rule names its number. |
-| **Linux (`pkg/gvx/syscallfilter_linux.go`)** | `ExtensionLockdown.RecvMsgFDs` registers pre-opened socketpair descriptor numbers before lockdown. | Allow `SYS_RECVMSG` pinned to each reserved FD with `seccomp.EqualTo`. Do not allow `SYS_SENDMSG`, because seccomp cannot inspect `SCM_RIGHTS` payloads and a compromised Sentry could leak `os.Root` or layer FDs. Defer `AllowSharedFutex`, because `runsc/boot/filter/config/config_main.go` already allows non-private `FUTEX_WAIT` and `FUTEX_WAKE`. |
+| **Linux (`pkg/gvx/syscallfilter_linux.go`)** | `ExtensionLockdown.RecvMsgFDs` registers pre-opened socketpair descriptor numbers before lockdown. | Allow `SYS_RECVMSG` pinned to each reserved FD with `seccomp.EqualTo`. Do not allow `SYS_SENDMSG`, because seccomp cannot inspect `SCM_RIGHTS` payloads and a compromised Sentry could leak `os.Root` or layer FDs. After lockdown, core also returns `EPERM` for `close` on a granted descriptor and for `dup3` that would overwrite that slot, so the number cannot be released or reused. The extension disconnects a finished or lost socket with `shutdown(2)` (`SHUT_RDWR`), which ends the connection without freeing the descriptor, and seccomp keeps the slot reserved until process exit; the permanent receive rule therefore cannot outlive the socket identity it authorizes. Defer `AllowSharedFutex`, because `runsc/boot/filter/config/config_main.go` already allows non-private `FUTEX_WAIT` and `FUTEX_WAKE`. |
 | **macOS (`pkg/hostlockdown/lockdown_darwin.go`)** | Zero Seatbelt profile edits required. | `OpenPreLockdown` opens descriptors and `mmap` rings before `sandbox_init_with_parameters`; `(allow signal (target children))` already allows worker termination. |
 | **Windows (`pkg/gvx/helper_proc_windows.go`)** | `PreLockdownEnv.SpawnHelper` launches workers before Sentry enters its single-process job. | Core confines every worker with a restricted token and a dedicated job carrying UI limits and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Sentry retains `PROCESS_DUP_HANDLE` toward the worker; the worker receives no duplication right into Sentry. |
 

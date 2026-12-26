@@ -26,8 +26,17 @@ import (
 // SCM_RIGHTS memfd descriptors on its renderer socket, so the core must pin
 // SYS_RECVMSG to that one descriptor. It adds no broad process, path, or
 // sendmsg grant.
+//
+// The client is pinned before its descriptor number is exposed. Once pinned,
+// renderer loss shuts the socket down without releasing the number, so the
+// permanent filter rule cannot outlive the socket identity it authorizes. If
+// the client was already lost before the pin could be acquired, its descriptor
+// is closed and no stable grant exists, so the requirements are empty.
 func gpuLockdownRequirements(client *gpurender.Client) gvx.ExtensionLockdown {
 	if client == nil {
+		return gvx.ExtensionLockdown{}
+	}
+	if !client.PinForLockdown() {
 		return gvx.ExtensionLockdown{}
 	}
 	return recvMsgFDGrant(client.RecvMsgFD())

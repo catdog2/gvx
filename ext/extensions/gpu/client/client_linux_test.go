@@ -22,10 +22,49 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
 )
+
+func TestRendererSocketPinLifecycle(t *testing.T) {
+	t.Run("loss after pin retains disconnected socket until close", func(t *testing.T) {
+		c, peer, _, _ := newWireTestClient(t, time.Second)
+		t.Cleanup(func() { _ = c.Close() })
+		if !c.PinForLockdown() {
+			t.Fatal("could not pin the live renderer socket")
+		}
+		fd := c.RecvMsgFD()
+		if fd < 0 {
+			t.Fatal("missing renderer socket")
+		}
+		before := identityOfFD(t, fd)
+
+		c.lose(errClosed, false)
+		if got := c.RecvMsgFD(); got != fd || identityOfFD(t, got) != before {
+			t.Fatalf("renderer loss changed its reserved socket: fd = %d, want %d", got, fd)
+		}
+		var buf [1]byte
+		if n, _, err := unix.Recvfrom(peer, buf[:], unix.MSG_DONTWAIT); n != 0 || err != nil {
+			t.Fatalf("renderer peer read = %d, %v; want EOF", n, err)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.RecvMsgFD(); got != -1 {
+			t.Fatalf("unlocked close kept descriptor %d", got)
+		}
+	})
+
+	t.Run("loss before pin cannot grant a descriptor", func(t *testing.T) {
+		c, _, _, _ := newWireTestClient(t, time.Second)
+		c.lose(errClosed, false)
+		if c.PinForLockdown() || c.RecvMsgFD() != -1 {
+			t.Fatal("a closed renderer socket could be pinned")
+		}
+	})
+}
 
 func envValue(env []string, key string) (string, bool) {
 	prefix := key + "="
@@ -94,12 +133,54 @@ func TestLinuxRenderNodeEnvironment(t *testing.T) {
 	})
 }
 
+func TestLinuxOmittedModeDefaultsToVirgl(t *testing.T) {
+	const exe = "/opt/gvx/bin/gvx-gpu-renderer"
+
+	// codebase-details-1-4: the Linux worker accepts VirGL only, so the
+	// zero-value client default must not be Venus. The CLI passes an explicit
+	// mode; this covers direct callers that leave Options.Mode unset.
+	if got := defaultClientMode(); got != gpuproto.ModeVirgl {
+		t.Fatalf("defaultClientMode() = %v, want %v", got, gpuproto.ModeVirgl)
+	}
+
+	t.Run("withDefaults selects virgl", func(t *testing.T) {
+		opts := Options{Path: exe}.withDefaults()
+		if opts.Mode != gpuproto.ModeVirgl {
+			t.Fatalf("omitted Mode after withDefaults = %v, want %v", opts.Mode, gpuproto.ModeVirgl)
+		}
+	})
+
+	t.Run("omitted mode reaches virgl argv", func(t *testing.T) {
+		// Start applies withDefaults before startProcess, so this is the
+		// argv path a direct Start caller gets on Linux.
+		args, _ := rendererCommandLine(Options{Path: exe}.withDefaults())
+		if !slices.Contains(args, gpuproto.ArgMode+gpuproto.ModeNameVirgl) {
+			t.Fatalf("omitted-mode args = %v, want the virgl mode argument", args)
+		}
+		if slices.Contains(args, gpuproto.ArgMode+gpuproto.ModeNameVenus) {
+			t.Fatalf("omitted-mode args = %v, unexpectedly contains the venus mode argument", args)
+		}
+	})
+
+	t.Run("explicit mode is preserved", func(t *testing.T) {
+		for _, mode := range []gpuproto.Mode{gpuproto.ModeVenus, gpuproto.ModeVirgl} {
+			opts := Options{Path: exe, Mode: mode}.withDefaults()
+			if opts.Mode != mode {
+				t.Fatalf("explicit Mode %v after withDefaults = %v, want %v", mode, opts.Mode, mode)
+			}
+		}
+	})
+}
+
 func TestRecvMsgFDReturnsTheSocketDescriptor(t *testing.T) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 	if err != nil {
 		t.Fatalf("Socketpair: %v", err)
 	}
-	defer unix.Close(fds[0])
+	// fds[0] is transferred to parentFile below and closed through it, then
+	// through the net.Conn duplicate. Do not defer a raw close here: after
+	// parentFile.Close the number can be reused, and a second close would
+	// close that reused descriptor. fds[1] stays owned by this test.
 	defer unix.Close(fds[1])
 	unix.CloseOnExec(fds[0])
 	unix.CloseOnExec(fds[1])

@@ -117,10 +117,12 @@ func (s *Sandbox) applyHostLockdownWith(
 // buildSyscallFilterProgram assembles the single Linux seccomp program for a
 // Sandbox. When trapRule is non-empty, it sits between denyRules and Allow.
 // Non-exec mmap calls trap to SIGSYS, while MAP_DENYWRITE re-executions pass.
-func buildSyscallFilterProgram(rules, denyRules seccomp.SyscallRules, trapRule seccomp.RuleSet, seccompOpts seccomp.ProgramOptions) *seccomp.Program {
-	sets := []seccomp.RuleSet{
-		{Rules: denyRules},
+func buildSyscallFilterProgram(rules, denyRules seccomp.SyscallRules, trapRule seccomp.RuleSet, seccompOpts seccomp.ProgramOptions, recvMsgFDs ...int) *seccomp.Program {
+	var sets []seccomp.RuleSet
+	if protected := extensionSocketProtectionRules(recvMsgFDs); protected.Size() != 0 {
+		sets = append(sets, seccomp.RuleSet{Rules: protected, Action: seccomp.ReturnError.Code(uint16(unix.EPERM))})
 	}
+	sets = append(sets, seccomp.RuleSet{Rules: denyRules})
 	if trapRule.Rules.Size() > 0 {
 		sets = append(sets, trapRule)
 	}
@@ -192,9 +194,8 @@ func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 		rules.Merge(raceRuntimeRules())
 		rules.Merge(deviceRules)
 		rules.Merge(embedderRules(s.cfg, hostDirs, len(s.volumes) > 0 || s.rootVolume != nil))
-		if extFDs := s.snapshotExtRecvMsgFDs(); len(extFDs) > 0 {
-			rules.Merge(extensionSeccompRules(extFDs))
-		}
+		extFDs := s.snapshotExtRecvMsgFDs()
+		rules.Merge(extensionSeccompRules(extFDs))
 		if helperPIDs := s.allLiveHelperPIDs(); len(helperPIDs) > 0 {
 			rules.Merge(helperChildSeccompRules(helperPIDs))
 		}
@@ -206,7 +207,7 @@ func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 			rules.Remove(unix.SYS_CLONE3)
 		}
 		install := func(trapRule seccomp.RuleSet) error {
-			return buildSyscallFilterProgram(rules, denyRules, trapRule, config.SeccompOptions(opt)).Install(nil)
+			return buildSyscallFilterProgram(rules, denyRules, trapRule, config.SeccompOptions(opt), extFDs...).Install(nil)
 		}
 		if sealer, ok := s.plat.(deferredMmapSealer); ok {
 			if err := sealer.SealError(); err != nil {
@@ -641,6 +642,23 @@ func extensionSeccompRules(recvMsgFDs []int) seccomp.SyscallRules {
 			seccomp.EqualTo(unix.F_GET_SEALS),
 			seccomp.EqualTo(0),
 		})
+	}
+	return rules
+}
+
+// extensionSocketProtectionRules keeps the socket in its reserved descriptor
+// slot for the lifetime of the numeric recvmsg grant. The base rules do not
+// allow dup2 or close_range.
+func extensionSocketProtectionRules(fds []int) seccomp.SyscallRules {
+	rules := seccomp.MakeSyscallRules(nil)
+	for _, fd := range fds {
+		if fd < 0 {
+			continue
+		}
+		// Linux consumes only the low 32 bits of these descriptor arguments.
+		match := seccomp.MaskedEqual(math.MaxUint32, uintptr(fd))
+		rules.Add(unix.SYS_CLOSE, seccomp.PerArg{match})
+		rules.Add(unix.SYS_DUP3, seccomp.PerArg{seccomp.AnyValue{}, match})
 	}
 	return rules
 }
