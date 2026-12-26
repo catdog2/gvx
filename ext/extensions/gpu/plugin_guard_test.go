@@ -71,6 +71,7 @@ func TestOpenPreLockdownSystrapHostBlockGuard(t *testing.T) {
 
 	t.Run("systrap sub-blocks fail closed before locate or spawn", func(t *testing.T) {
 		ext := NewExtension(Options{Mode: ModeVirgl, RendererPath: missingRenderer})
+		ext.hostGOOS = func() string { return "linux" }
 		_, err := ext.OpenPreLockdown(ctx, gvx.PreLockdownEnv{
 			PlatformName:  "systrap",
 			HostBlockSize: 16384,
@@ -85,6 +86,7 @@ func TestOpenPreLockdownSystrapHostBlockGuard(t *testing.T) {
 
 	t.Run("ordinary 4 KiB systrap reaches renderer locate", func(t *testing.T) {
 		ext := NewExtension(Options{Mode: ModeVirgl, RendererPath: missingRenderer})
+		ext.hostGOOS = func() string { return "linux" }
 		_, err := ext.OpenPreLockdown(ctx, gvx.PreLockdownEnv{
 			PlatformName:  "systrap",
 			HostBlockSize: 0,
@@ -99,6 +101,7 @@ func TestOpenPreLockdownSystrapHostBlockGuard(t *testing.T) {
 
 	t.Run("kvm with a block size passes the systrap-only guard", func(t *testing.T) {
 		ext := NewExtension(Options{Mode: ModeVirgl, RendererPath: missingRenderer})
+		ext.hostGOOS = func() string { return "linux" }
 		_, err := ext.OpenPreLockdown(ctx, gvx.PreLockdownEnv{
 			PlatformName:  "kvm",
 			HostBlockSize: 16384,

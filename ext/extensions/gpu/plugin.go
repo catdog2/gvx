@@ -22,6 +22,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -150,11 +151,24 @@ type Extension struct {
 	opts Options
 	// macOSVersion overrides hostMacOSVersion in unit tests when non-nil.
 	macOSVersion func() string
+	// hostGOOS overrides runtime.GOOS in the resolved-backend check when
+	// non-nil, so tests can simulate another host operating system.
+	hostGOOS func() string
 }
 
 // NewExtension constructs an immutable GPU Extension from opts.
 func NewExtension(opts Options) *Extension {
 	return &Extension{opts: opts}
+}
+
+// resolvedGOOS returns the host operating system for the resolved-backend
+// check. Production uses runtime.GOOS. Tests set hostGOOS to simulate a
+// Windows host on Linux without changing the extension SPI.
+func (e *Extension) resolvedGOOS() string {
+	if e.hostGOOS != nil {
+		return e.hostGOOS()
+	}
+	return runtime.GOOS
 }
 
 // Name implements gvx.Extension.Name.
@@ -256,19 +270,33 @@ func requireLinuxMode(mode Mode) error {
 	return nil
 }
 
-// requireBackend refuses each backend that cannot run mode. The name is the
-// resolved backend of the sandbox: hvf on darwin, whpx on Windows, and kvm or
-// systrap on Linux.
-func requireBackend(mode Mode, name string) error {
-	switch name {
-	case string(gvx.PlatformHVF):
+// requireBackend refuses a resolved backend that the host or mode cannot run.
+// goos is the host operating system and name is the resolved backend. The name
+// is hvf on darwin, whpx on Windows, and kvm or systrap on Linux. The systrap
+// name is valid on Linux but unsupported on Windows, where it is only the
+// fallback when platform auto cannot select whpx. The host check rejects that
+// Windows fallback before the renderer worker is located or spawned.
+func requireBackend(mode Mode, goos, name string) error {
+	switch goos {
+	case "darwin":
+		if name != string(gvx.PlatformHVF) {
+			return fmt.Errorf("%w: GPU mode %s on darwin requires the hvf backend, got resolved backend %q", gvx.ErrPlatformUnavailable, mode, name)
+		}
+		// hvf runs both venus and virgl.
 		return nil
-	case string(gvx.PlatformWHPX):
+	case "windows":
+		if name != string(gvx.PlatformWHPX) {
+			return fmt.Errorf("%w: GPU mode %s on windows requires the whpx backend, got resolved backend %q", gvx.ErrPlatformUnavailable, mode, name)
+		}
 		return requireWindowsMode(mode)
-	case string(gvx.PlatformKVM), string(gvx.PlatformSystrap):
-		return requireLinuxMode(mode)
+	case "linux":
+		switch name {
+		case string(gvx.PlatformKVM), string(gvx.PlatformSystrap):
+			return requireLinuxMode(mode)
+		}
+		return fmt.Errorf("%w: GPU mode %s on linux requires the kvm or systrap backend, got resolved backend %q", gvx.ErrPlatformUnavailable, mode, name)
 	}
-	return fmt.Errorf("%w: GPU mode %s requires the hvf, whpx, kvm, or systrap backend, got %q", gvx.ErrPlatformUnavailable, mode, name)
+	return fmt.Errorf("%w: GPU mode %s requires a supported host (darwin, windows, linux), got GOOS %q", gvx.ErrPlatformUnavailable, mode, goos)
 }
 
 // rejectSystrapSubBlockBlobs fails closed when systrap maps guest memory in
@@ -299,7 +327,7 @@ func (e *Extension) OpenPreLockdown(ctx context.Context, env gvx.PreLockdownEnv)
 	if err != nil {
 		return nil, err
 	}
-	if err := requireBackend(mode, env.PlatformName); err != nil {
+	if err := requireBackend(mode, e.resolvedGOOS(), env.PlatformName); err != nil {
 		return nil, err
 	}
 	if err := rejectSystrapSubBlockBlobs(env.PlatformName, env.HostBlockSize); err != nil {
