@@ -359,6 +359,7 @@ type kvmPreLockdownProbeExtension struct {
 
 func (*kvmPreLockdownProbeExtension) Name() string                 { return "kvm-prelockdown-probe" }
 func (*kvmPreLockdownProbeExtension) Validate(ValidationEnv) error { return nil }
+func (*kvmPreLockdownProbeExtension) NeedsHelperSpawn() bool       { return true }
 
 func (e *kvmPreLockdownProbeExtension) OpenPreLockdown(ctx context.Context, env PreLockdownEnv) (BoundExtension, error) {
 	if env.PlatformName != string(PlatformKVM) {

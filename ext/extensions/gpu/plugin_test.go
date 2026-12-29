@@ -54,7 +54,6 @@ func TestCLIPluginFlagsAndValidation(t *testing.T) {
 	}
 	ext := cfg.Extensions[0].(*Extension)
 	ext.macOSVersion = func() string { return "26.0" }
-	ext.hostGOOS = func() string { return "darwin" }
 	if ext.Options().Mode != ModeVenus || ext.Options().MemoryLimitBytes != 512<<20 {
 		t.Fatalf("options = %+v, want venus / 512MiB", ext.Options())
 	}
@@ -83,13 +82,11 @@ func TestCLIPluginFlagsAndValidation(t *testing.T) {
 		t.Fatalf("Validate(macOS 15.4) err = %v, want ErrPlatformUnavailable", err)
 	}
 
-	// OpenPreLockdown rejects non-hvf platforms and missing renderers explicitly
-	// on the simulated darwin host.
+	// OpenPreLockdown rejects systrap and missing renderers explicitly.
 	if _, err := ext.OpenPreLockdown(context.Background(), gvx.PreLockdownEnv{PlatformName: "systrap"}); !errors.Is(err, gvx.ErrPlatformUnavailable) {
 		t.Fatalf("OpenPreLockdown(systrap) err = %v, want ErrPlatformUnavailable", err)
 	}
 	extMissing := NewExtension(Options{Mode: ModeVenus, RendererPath: "/nonexistent/gvx-gpu-renderer"})
-	extMissing.hostGOOS = func() string { return "darwin" }
 	if _, err := extMissing.OpenPreLockdown(context.Background(), gvx.PreLockdownEnv{PlatformName: "hvf"}); !errors.Is(err, ErrRendererUnavailable) {
 		t.Fatalf("OpenPreLockdown(missing renderer) err = %v, want ErrRendererUnavailable", err)
 	}
@@ -280,13 +277,11 @@ func linuxEnv(arch string, platform gvx.PlatformType) gvx.ValidationEnv {
 	return gvx.ValidationEnv{GOOS: "linux", GOARCH: arch, Platform: platform}
 }
 
-func TestValidateLinuxAcceptsKVMAndSystrapWithVirgl(t *testing.T) {
+func TestValidateLinuxAcceptsKVMWithVirgl(t *testing.T) {
 	ext := NewExtension(Options{Mode: ModeVirgl})
 	for _, arch := range []string{"amd64", "arm64"} {
-		for _, platform := range []gvx.PlatformType{gvx.PlatformKVM, gvx.PlatformSystrap, gvx.PlatformAuto, ""} {
-			if err := ext.Validate(linuxEnv(arch, platform)); err != nil {
-				t.Errorf("Validate(linux/%s, platform %q, virgl) err = %v, want nil", arch, platform, err)
-			}
+		if err := ext.Validate(linuxEnv(arch, gvx.PlatformKVM)); err != nil {
+			t.Errorf("Validate(linux/%s, platform kvm, virgl) err = %v, want nil", arch, err)
 		}
 	}
 }
@@ -297,7 +292,7 @@ func TestValidateLinuxRefusalsGiveTheDocumentedErrors(t *testing.T) {
 	off := NewExtension(Options{Mode: ModeOff})
 	checkpoint := linuxEnv("amd64", gvx.PlatformKVM)
 	checkpoint.HasCheckpoint = true
-	restore := linuxEnv("amd64", gvx.PlatformSystrap)
+	restore := linuxEnv("amd64", gvx.PlatformKVM)
 	restore.IsRestore = true
 
 	for _, tc := range []struct {
@@ -309,10 +304,13 @@ func TestValidateLinuxRefusalsGiveTheDocumentedErrors(t *testing.T) {
 		{"venus with kvm", venus, linuxEnv("amd64", gvx.PlatformKVM), gvx.ErrPlatformUnavailable},
 		{"venus with systrap", venus, linuxEnv("arm64", gvx.PlatformSystrap), gvx.ErrPlatformUnavailable},
 		{"venus with auto", venus, linuxEnv("amd64", gvx.PlatformAuto), gvx.ErrPlatformUnavailable},
+		{"virgl with systrap backend", virgl, linuxEnv("amd64", gvx.PlatformSystrap), gvx.ErrPlatformUnavailable},
+		{"virgl with auto backend", virgl, linuxEnv("arm64", gvx.PlatformAuto), gvx.ErrPlatformUnavailable},
+		{"virgl with no backend", virgl, linuxEnv("amd64", ""), gvx.ErrPlatformUnavailable},
 		{"virgl with hvf backend", virgl, linuxEnv("amd64", gvx.PlatformHVF), gvx.ErrPlatformUnavailable},
 		{"virgl with whpx backend", virgl, linuxEnv("arm64", gvx.PlatformWHPX), gvx.ErrPlatformUnavailable},
 		{"virgl on linux/386", virgl, linuxEnv("386", gvx.PlatformKVM), gvx.ErrPlatformUnavailable},
-		{"virgl on linux/riscv64", virgl, linuxEnv("riscv64", gvx.PlatformSystrap), gvx.ErrPlatformUnavailable},
+		{"virgl on linux/riscv64", virgl, linuxEnv("riscv64", gvx.PlatformKVM), gvx.ErrPlatformUnavailable},
 		{"virgl with a checkpoint", virgl, checkpoint, gvx.ErrCheckpointExtensionUnsupported},
 		{"virgl with a restore", virgl, restore, gvx.ErrCheckpointExtensionUnsupported},
 		{"mode off", off, linuxEnv("amd64", gvx.PlatformKVM), gvx.ErrInvalidConfig},
@@ -352,17 +350,20 @@ func TestValidateDarwinKeepsItsRulesWithWindowsSupport(t *testing.T) {
 
 func TestOpenPreLockdownUsesRuntimeHostByDefault(t *testing.T) {
 	const missing = "/nonexistent/gvx-gpu-renderer"
-	platform := "systrap"
+	platform := "kvm"
 	switch runtime.GOOS {
 	case "darwin":
 		platform = "hvf"
 	case "windows":
 		platform = "whpx"
+	case "linux":
+	default:
+		platform = ""
 	}
 	ext := NewExtension(Options{Mode: ModeVirgl, RendererPath: missing})
 	_, err := ext.OpenPreLockdown(context.Background(), gvx.PreLockdownEnv{PlatformName: platform})
 	want := ErrRendererUnavailable
-	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+	if platform == "" {
 		want = gvx.ErrPlatformUnavailable
 	}
 	if !errors.Is(err, want) {
@@ -370,45 +371,27 @@ func TestOpenPreLockdownUsesRuntimeHostByDefault(t *testing.T) {
 	}
 }
 
-func TestOpenPreLockdownPlatformRulesByHost(t *testing.T) {
-	const missing = "/nonexistent/gvx-gpu-renderer"
+func TestRequireBackendRules(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		host     string
 		mode     Mode
 		platform string
 		want     error
 	}{
-		// Each supported host and mode reaches the renderer lookup.
-		{"darwin venus on hvf", "darwin", ModeVenus, "hvf", ErrRendererUnavailable},
-		{"darwin virgl on hvf", "darwin", ModeVirgl, "hvf", ErrRendererUnavailable},
-		{"windows virgl on whpx", "windows", ModeVirgl, "whpx", ErrRendererUnavailable},
-		{"linux virgl on kvm", "linux", ModeVirgl, "kvm", ErrRendererUnavailable},
-		{"linux virgl on systrap", "linux", ModeVirgl, "systrap", ErrRendererUnavailable},
-		// Wrong host backends and modes fail before the renderer lookup.
-		{"darwin venus on systrap", "darwin", ModeVenus, "systrap", gvx.ErrPlatformUnavailable},
-		{"darwin virgl on whpx", "darwin", ModeVirgl, "whpx", gvx.ErrPlatformUnavailable},
-		{"darwin virgl on kvm", "darwin", ModeVirgl, "kvm", gvx.ErrPlatformUnavailable},
-		{"windows venus on whpx", "windows", ModeVenus, "whpx", gvx.ErrPlatformUnavailable},
-		{"windows virgl on systrap", "windows", ModeVirgl, "systrap", gvx.ErrPlatformUnavailable},
-		{"windows virgl on kvm", "windows", ModeVirgl, "kvm", gvx.ErrPlatformUnavailable},
-		{"windows virgl on hvf", "windows", ModeVirgl, "hvf", gvx.ErrPlatformUnavailable},
-		{"linux venus on kvm", "linux", ModeVenus, "kvm", gvx.ErrPlatformUnavailable},
-		{"linux venus on systrap", "linux", ModeVenus, "systrap", gvx.ErrPlatformUnavailable},
-		{"linux virgl on whpx", "linux", ModeVirgl, "whpx", gvx.ErrPlatformUnavailable},
-		{"linux virgl on hvf", "linux", ModeVirgl, "hvf", gvx.ErrPlatformUnavailable},
-		{"virgl with no platform", "linux", ModeVirgl, "", gvx.ErrPlatformUnavailable},
-		{"android virgl on systrap", "android", ModeVirgl, "systrap", gvx.ErrPlatformUnavailable},
+		{"darwin venus on hvf", ModeVenus, "hvf", nil},
+		{"darwin virgl on hvf", ModeVirgl, "hvf", nil},
+		{"windows virgl on whpx", ModeVirgl, "whpx", nil},
+		{"linux virgl on kvm", ModeVirgl, "kvm", nil},
+		{"darwin venus on systrap", ModeVenus, "systrap", gvx.ErrPlatformUnavailable},
+		{"windows virgl on systrap", ModeVirgl, "systrap", gvx.ErrPlatformUnavailable},
+		{"linux virgl on systrap", ModeVirgl, "systrap", gvx.ErrPlatformUnavailable},
+		{"windows venus on whpx", ModeVenus, "whpx", gvx.ErrPlatformUnavailable},
+		{"linux venus on kvm", ModeVenus, "kvm", gvx.ErrPlatformUnavailable},
+		{"virgl with no platform", ModeVirgl, "", gvx.ErrPlatformUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ext := NewExtension(Options{Mode: tc.mode, RendererPath: missing})
-			ext.hostGOOS = func() string { return tc.host }
-			_, err := ext.OpenPreLockdown(context.Background(), gvx.PreLockdownEnv{PlatformName: tc.platform})
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("OpenPreLockdown err = %v, want %v", err, tc.want)
-			}
-			if tc.want == gvx.ErrPlatformUnavailable && errors.Is(err, ErrRendererUnavailable) {
-				t.Fatalf("platform rejection happened after renderer lookup: err wraps ErrRendererUnavailable: %v", err)
+			if err := requireBackend(tc.mode, tc.platform); !errors.Is(err, tc.want) {
+				t.Fatalf("requireBackend(%s, %q) err = %v, want %v", tc.mode, tc.platform, err, tc.want)
 			}
 		})
 	}
@@ -422,7 +405,6 @@ func TestOpenPreLockdownWindowsSystrapFallbackStopsBeforeRendererLookup(t *testi
 	spawnErr := errors.New("renderer spawn attempted")
 	spawned := false
 	ext := NewExtension(Options{Mode: ModeVirgl, RendererPath: rendererPath})
-	ext.hostGOOS = func() string { return "windows" }
 	_, err := ext.OpenPreLockdown(context.Background(), gvx.PreLockdownEnv{
 		PlatformName: "systrap",
 		SpawnHelper: func(context.Context, gvx.HelperSpec) (*gvx.HelperProcess, error) {

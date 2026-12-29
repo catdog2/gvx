@@ -52,9 +52,19 @@ func (s *Sandbox) applyHostLockdownWith(
 ) (hostlockdown.Status, error) {
 	recvMsgFDs := s.snapshotExtRecvMsgFDs()
 	devices := s.snapshotExtDevices()
+	if err := rejectCompetingProcessLockdownOwner(s); err != nil {
+		return hostlockdown.Status{}, err
+	}
 	st, installedBySelf, err := func() (hostlockdown.Status, bool, error) {
 		procLockdownMu.Lock()
-		defer procLockdownMu.Unlock()
+		if err := beginProcessLockdownApply(s); err != nil {
+			procLockdownMu.Unlock()
+			return hostlockdown.Status{}, false, err
+		}
+		defer func() {
+			endProcessLockdownApply()
+			procLockdownMu.Unlock()
+		}()
 
 		opts := s.lockdownOptions()
 		mapsFD := -1
@@ -111,6 +121,9 @@ func (s *Sandbox) applyHostLockdownWith(
 		return hostlockdown.Status{}, fmt.Errorf("gvx: extension host devices: %w", err)
 	}
 	warnDeviceLandlockV4(s.cfg.Warnings, weak, st.LandlockABI)
+	// The owner's apply succeeded and its grants are recorded. Release the
+	// reservation so later sandboxes observe the active process lockdown.
+	s.releaseProcessLockdownOwnership()
 	return st, nil
 }
 

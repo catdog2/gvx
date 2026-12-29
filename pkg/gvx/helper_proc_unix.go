@@ -41,6 +41,13 @@ type HelperProcess struct {
 }
 
 func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, error) {
+	return spawnHelperProcessOwned(ctx, nil, spec)
+}
+
+// spawnHelperProcessOwned launches one helper process for s. A nil s is a
+// direct package-level call. The admission check runs under procLockdownMu so
+// a reservation or host lockdown cannot start between the check and exec.
+func spawnHelperProcessOwned(ctx context.Context, s *Sandbox, spec HelperSpec) (*HelperProcess, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -52,6 +59,9 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 	defer procLockdownMu.RUnlock()
 	if hostlockdown.IsLockedDown() {
 		return nil, ErrLockdownActive
+	}
+	if err := admitProcessHelperSpawn(s); err != nil {
+		return nil, err
 	}
 
 	cmd := exec.Command(spec.Path, spec.Args...)

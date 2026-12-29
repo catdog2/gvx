@@ -298,7 +298,9 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 	if err := validateConfigExtensions(cfg, false); err != nil {
 		return nil, err
 	}
-	applyHostMemoryDefaults()
+	if err := admitKernelMemoryFile(); err != nil {
+		return nil, err
+	}
 
 	sb = &Sandbox{
 		cfg:            cfg,
@@ -306,10 +308,18 @@ func New(ctx context.Context, cfg Config) (_ *Sandbox, retErr error) {
 		runDone:        make(chan struct{}),
 		detachDebugLog: attachDebugLogSink(cfg.DebugLog),
 	}
-	sb.initControlState()
 	cleanup := func(cause error) (*Sandbox, error) {
 		return nil, errors.Join(cause, sb.Close())
 	}
+	// Reserve process lockdown ownership before any other host setup or
+	// extension callback when an extension may spawn helpers.
+	if extensionsNeedHelperSpawn(sandboxExtensions(cfg, sb)) {
+		if err := sb.reserveProcessLockdownOwnership(); err != nil {
+			return cleanup(err)
+		}
+	}
+	applyHostMemoryDefaults()
+	sb.initControlState()
 	if err := sb.captureHostIdentity(); err != nil {
 		return cleanup(err)
 	}
@@ -1240,6 +1250,9 @@ func (s *Sandbox) Close() error {
 		s.detachDebugLog = nil
 	}
 
+	// Every teardown step and joined helper close has finished. Release only
+	// after those resources are inert, including when a step returned an error.
+	s.releaseProcessLockdownOwnership()
 	s.closeErr = errors.Join(errs...)
 	return s.closeErr
 }

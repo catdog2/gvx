@@ -28,6 +28,8 @@ import (
 )
 
 // SPIVersion increments when an exported Extension SPI contract changes.
+// Additive optional interfaces that existing Extension and BoundExtension
+// implementations do not need keep the same version.
 const SPIVersion = 3
 
 var (
@@ -152,6 +154,16 @@ type Extension interface {
 	OpenPreLockdown(ctx context.Context, env PreLockdownEnv) (BoundExtension, error)
 }
 
+// HelperSpawnExtension is an optional Extension interface for an extension
+// whose OpenPreLockdown can start helper processes. Core reserves process
+// lockdown ownership before calling OpenPreLockdown on such an extension, so
+// a competing sandbox cannot apply host lockdown first. When host lockdown is
+// already active, or another sandbox owns that reservation, core returns
+// ErrLockdownActive without calling OpenPreLockdown.
+type HelperSpawnExtension interface {
+	NeedsHelperSpawn() bool
+}
+
 // ValidationEnv supplies sandbox configuration to Extension.Validate before
 // opening any host handles.
 type ValidationEnv struct {
@@ -168,7 +180,6 @@ type ValidationEnv struct {
 type PreLockdownEnv struct {
 	PlatformName     string // "hvf", "whpx", "kvm", or "systrap"
 	HostMappingAlign uint64 // 16384 on hvf and 16K Linux; 4096 on whpx, 4K Linux, winsystrap
-	HostBlockSize    uint64 // resolved backend host block size; 0 when the platform maps single guest pages
 	HostRAMBytes     uint64
 	SharedMemory     *shm.Importer
 	SpawnHelper      func(ctx context.Context, spec HelperSpec) (*HelperProcess, error)

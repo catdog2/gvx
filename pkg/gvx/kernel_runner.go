@@ -32,6 +32,7 @@ import (
 	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
@@ -196,8 +197,17 @@ var errRunConsumed = errors.New("gvx: Sandbox.Run already ran and consumed the k
 
 // createKernelMemoryFile creates the Sentry MemoryFile on an anonymous host
 // backing file. New calls it before the host lockdown because the lockdown
-// denies new host file creation.
+// denies new host file creation and executable mappings. On Linux and Android,
+// procLockdownMu.RLock serializes this pre-lockdown work with pkg/gvx lockdown
+// transitions.
 func createKernelMemoryFile(maxLoadBytes, maxCommittedBytes uint64, sharedSection bool) (*pgalloc.MemoryFile, error) {
+	if kernelMemoryFileRequiresExecInit() {
+		procLockdownMu.RLock()
+		defer procLockdownMu.RUnlock()
+		if err := admitKernelMemoryFile(); err != nil {
+			return nil, err
+		}
+	}
 	const memFileName = "gvx-kernel-memory"
 	memFD, err := memutil.CreateMemFD(memFileName, 0)
 	if err != nil {
@@ -222,6 +232,20 @@ func createKernelMemoryFile(maxLoadBytes, maxCommittedBytes uint64, sharedSectio
 		return nil, errors.Join(fmt.Errorf("gvx: init pgalloc.MemoryFile: %w", err), memFile.Close())
 	}
 	return mf, nil
+}
+
+func kernelMemoryFileRequiresExecInit() bool {
+	return runtime.GOOS == "linux" || runtime.GOOS == "android"
+}
+
+// admitKernelMemoryFile rejects active Linux and Android lockdown before host
+// setup. createKernelMemoryFile repeats this check under procLockdownMu to
+// serialize executable mapping verification with pkg/gvx lockdown transitions.
+func admitKernelMemoryFile() error {
+	if !kernelMemoryFileRequiresExecInit() || !hostlockdown.IsLockedDown() {
+		return nil
+	}
+	return fmt.Errorf("gvx: kernel memory file executable mapping verification is not supported after host lockdown: %w", ErrLockdownActive)
 }
 
 func createSandboxLimitSet() (*limits.LimitSet, error) {

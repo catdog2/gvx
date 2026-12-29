@@ -504,6 +504,46 @@ func TestHelperProcessReportsTheExitCode(t *testing.T) {
 	}
 }
 
+func TestConcurrentHelperCloseWaitsForJobCleanup(t *testing.T) {
+	hp, err := spawnHelperProcess(context.Background(), helperTestSpec(t, "close-test", "exit", helperTestCodeEnv+"=0"))
+	if err != nil {
+		t.Fatalf("spawnHelperProcess: %v", err)
+	}
+	t.Cleanup(func() { _ = hp.Close() })
+	if err := helperWaitWithin(t, hp, helperTestWait); err != nil {
+		t.Fatalf("helper exit: %v", err)
+	}
+
+	const callers = 8
+	start := make(chan struct{})
+	results := make(chan error, callers)
+	for range callers {
+		go func() {
+			<-start
+			err := hp.Close()
+			hp.mu.Lock()
+			if hp.job != 0 || hp.proc != 0 {
+				err = errors.Join(err, errors.New("helper handles still owned after Close"))
+			}
+			hp.mu.Unlock()
+			results <- err
+		}()
+	}
+	close(start)
+	ctx, cancel := context.WithTimeout(context.Background(), helperTestWait)
+	defer cancel()
+	for range callers {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("concurrent Close calls did not finish")
+		}
+	}
+}
+
 func TestHelperProcessReportsAKill(t *testing.T) {
 	hp, err := spawnHelperProcess(context.Background(), helperTestSpec(t, "kill-test", "sleeper"))
 	if err != nil {

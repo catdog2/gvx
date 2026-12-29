@@ -786,6 +786,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 			return nil, fmt.Errorf("%w: ephemeral ext4lite volume at %q cannot be restored", ErrInvalidConfig, cm.GuestPath)
 		}
 	}
+	if err := admitKernelMemoryFile(); err != nil {
+		return nil, err
+	}
 	manifest, err := readAndParseManifest(opts.Dir)
 	if err != nil {
 		return nil, err
