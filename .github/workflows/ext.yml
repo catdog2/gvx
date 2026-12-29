@@ -28,7 +28,6 @@ on:
       - "scripts/codesign-exec.sh"
       - "entitlements.plist"
       - "pkg/sentry/platform/hvf/**"
-      - "pkg/sentry/platform/systrap/**"
       - "go.mod"
       - "go.sum"
   pull_request:
@@ -53,7 +52,6 @@ on:
       - "scripts/codesign-exec.sh"
       - "entitlements.plist"
       - "pkg/sentry/platform/hvf/**"
-      - "pkg/sentry/platform/systrap/**"
       - "go.mod"
       - "go.sum"
   workflow_dispatch:
