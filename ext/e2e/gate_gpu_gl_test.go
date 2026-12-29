@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"z.gfire.dev/gvx/pkg/gvx"
 )
 
 const (
@@ -145,12 +147,22 @@ func g3GuestExitError(name string, res gpuRunResult) string {
 	return fmt.Sprintf("%s guest exited %d, want 0; %s", name, res.code, g3RunOutput(res))
 }
 
+// g3Backend returns the explicit rungv backend of a G3 run. Linux G3 selects
+// kvm; darwin keeps the default auto resolution to hvf.
+func g3Backend() string {
+	if runtime.GOOS == "linux" {
+		return string(gvx.PlatformKVM)
+	}
+	return ""
+}
+
 // runG3 runs g3.sh once and returns its GVX-G3 and GVX-GL values.
 func runG3(t *testing.T, art, name, mode, expect string) (g3, gl map[string]string, outDir string, res gpuRunResult) {
 	t.Helper()
 	runDir, out := newGPURunDir(t, art, name)
 	res = runGPUGuest(t, runDir, gpuRun{
 		mode:      mode,
+		backend:   g3Backend(),
 		image:     g1Image,
 		net:       "nat",
 		workspace: g1Workspace(t),
@@ -171,10 +183,10 @@ func runG3(t *testing.T, art, name, mode, expect string) (g3, gl map[string]stri
 // requireG3Gate skips TestE2EGateGPUOpenGL unless the user opted in and the
 // host can run the G3 virgl GL gate. G3 is the one hardware GPU gate that also
 // runs on Linux: darwin/arm64 with hvf (as before) and linux/amd64 or
-// linux/arm64 with the systrap backend and a host DRM render node. The Venus
-// and macOS-only gates keep requireGPUGate. The rungvx run keeps the host and
-// Sentry lockdown at its default (see runGPUGuest and rungvArgs); this gate
-// adds no lockdown-disabling flag.
+// linux/arm64 with the explicit kvm backend, /dev/kvm access, and a host DRM
+// render node. The Venus and macOS-only gates keep requireGPUGate. The rungvx
+// run keeps the host and Sentry lockdown at its default (see runGPUGuest and
+// rungvArgs); this gate adds no lockdown-disabling flag.
 func requireG3Gate(t *testing.T) {
 	t.Helper()
 	requireGPUOptIn(t)
@@ -182,7 +194,7 @@ func requireG3Gate(t *testing.T) {
 	case runtime.GOOS == "darwin" && runtime.GOARCH == "arm64":
 		requireAutoPlatform(t) // hvf
 	case runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64"):
-		requireAutoPlatform(t) // systrap
+		requireBackend(t, gateBackend{"kvm", gvx.PlatformKVM})
 	default:
 		t.Skipf("G3 needs darwin/arm64 or linux/{amd64,arm64}, not %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
@@ -376,6 +388,16 @@ Device platform:
 Device #0:
 OpenGL ES profile renderer: device-should-not-appear
 `
+
+func TestG3BackendSelectsKVMOnLinux(t *testing.T) {
+	want := ""
+	if runtime.GOOS == "linux" {
+		want = string(gvx.PlatformKVM)
+	}
+	if got := g3Backend(); got != want {
+		t.Fatalf("g3Backend() = %q, want %q on %s", got, want, runtime.GOOS)
+	}
+}
 
 // TestG3FailureDiagnosticsIncludeStdoutAndLogTail verifies that g3RunOutput
 // formats the guest output and the end of the Sentry log for a failed run.

@@ -100,8 +100,8 @@ func requireGPURendererPath(t *testing.T) {
 // requireGPUGate skips the calling macOS GPU gate unless the user asked for
 // the GPU gates and the darwin/arm64 hvf host can run them. The Venus and
 // macOS-only gates G1/G2, guard, kill, and WebGL CTS use it; the virgl GL gate
-// G3 also runs on Linux and uses requireG3Gate. With the opt-in set, a missing
-// renderer is a failure, not a skip.
+// G3 also runs on Linux KVM and uses requireG3Gate. With the opt-in set, a
+// missing renderer is a failure, not a skip.
 func requireGPUGate(t *testing.T) {
 	t.Helper()
 	requireGPUOptIn(t)
@@ -162,6 +162,7 @@ func gpuModeEnabled(mode string) bool {
 type gpuRun struct {
 	gpu         bool              // -gpu=venus when true and mode is empty, -gpu=off otherwise (kept for G1)
 	mode        string            // -gpu value when not empty: "venus", "virgl", or "off"
+	backend     string            // --backend value when non-empty
 	image       string            // OCI image reference
 	net         string            // -net value
 	workspace   string            // host directory at /workspace
@@ -246,6 +247,9 @@ func rungvArgs(t *testing.T, r gpuRun) []string {
 	}
 	args := []string{"run", "-gpu=" + mode, "-net=" + r.net, "-cache-dir", sharedCacheDir(t),
 		"-workspace", r.workspace, "-v", r.out + ":" + gpuOutGuestPath}
+	if r.backend != "" {
+		args = append(args, "--backend="+r.backend)
+	}
 	hosts := make([]string, 0, len(r.readOnly))
 	for host := range r.readOnly {
 		hosts = append(hosts, host)
