@@ -126,7 +126,7 @@ The `confine-linux-seccomp` test prints `1/2 confine-linux-seccomp OK` and the `
 
 ```bash
 # 5. Wire an ext_gpu rungvx to the locally built worker.
-rungvx run -gpu=virgl -gpu-renderer="$PWD/build/linux/gvx-gpu-renderer" IMAGE [COMMAND...]
+rungvx run --backend=kvm -gpu=virgl -gpu-renderer="$PWD/build/linux/gvx-gpu-renderer" IMAGE [COMMAND...]
 ```
 
 On Linux only `-gpu=virgl` runs, on the `kvm` backend with usable `/dev/kvm` and guest Mesa (`libgl1-mesa-dri`, `libegl-mesa0`). Select it explicitly with `--backend=kvm`; platform `auto` resolves to `systrap` on Linux and is rejected for GPU. `-gpu-renderer` or `GVX_GPU_RENDERER` locates the worker, and the worker alone opens the host render node. Section 4.15 of [`docs/cli.md`](../../../docs/cli.md) lists the runtime limits and renderer search paths.
