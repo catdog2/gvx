@@ -11,7 +11,7 @@ Checkpoints from earlier builds won't load in this release. The saved state of `
 - The engine and guest benchmarks can measure `io_uring` separately or compare it with ordinary system calls. The comparison is opt-in.
 - Windows `systrap` on amd64 preserves AVX and AVX-512 registers across interrupts and signal returns. Forced stops no longer carry the single-step flag into a syscall trampoline's register save.
 - The viewer has its own third-party notices, including the B612 fonts under the SIL Open Font License 1.1. `rungvx license` continues to list runtime dependencies only.
-- `-gpu=virgl` enables OpenGL on Linux amd64 and arm64 with a separately built EGL/GBM renderer. The worker opens one DRM render node, `/dev/dri/renderD128` by default. Set `GVX_GPU_RENDER_NODE` to select another. VirGL supports KVM and systrap without sub-block mappings. See [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu).
+- `-gpu=virgl` enables OpenGL on Linux amd64 and arm64 on the KVM backend with a separately built EGL/GBM renderer. Linux VirGL requires usable `/dev/kvm` and explicit `--backend=kvm`; platform `auto` resolves to `systrap` and is rejected. The worker opens one DRM render node, `/dev/dri/renderD128` by default. Set `GVX_GPU_RENDER_NODE` to select another. The Linux G3 gate selects `kvm` and skips when `/dev/kvm` is unavailable. See [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu).
 
 ## [v0.44.10022026122600] - 2026-12-27
 

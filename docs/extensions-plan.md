@@ -202,7 +202,7 @@ package gvx
 // Version 3 changed the RecvMsgFDs grant: after lockdown core reserves each
 // descriptor number for process life and rejects close and descriptor
 // replacement on it; the extension disconnects the socket with shutdown(2)
-// instead of releasing it.
+// instead of releasing it. Additive optional interfaces keep the same version.
 const SPIVersion = 3
 
 // Extension configures an optional host-backed capability for one Sandbox.
@@ -211,6 +211,16 @@ type Extension interface {
 	Name() string
 	Validate(env ValidationEnv) error
 	OpenPreLockdown(ctx context.Context, env PreLockdownEnv) (BoundExtension, error)
+}
+
+// HelperSpawnExtension is an optional Extension interface for an extension
+// whose OpenPreLockdown can start helper processes. Core reserves process
+// lockdown ownership before calling OpenPreLockdown on such an extension, so
+// a competing sandbox cannot apply host lockdown first. Under active lockdown
+// or another owner reservation, core returns ErrLockdownActive without calling
+// OpenPreLockdown.
+type HelperSpawnExtension interface {
+	NeedsHelperSpawn() bool
 }
 
 type ValidationEnv struct {
@@ -225,7 +235,6 @@ type ValidationEnv struct {
 type PreLockdownEnv struct {
 	PlatformName     string // "hvf", "whpx", "kvm", or "systrap"
 	HostMappingAlign uint64 // 16384 on hvf and 16K Linux; 4096 on whpx, 4K Linux, winsystrap
-	HostBlockSize    uint64 // resolved backend host block size; 0 when the platform maps single guest pages
 	HostRAMBytes     uint64
 	SharedMemory     *shm.Importer
 	SpawnHelper      func(ctx context.Context, spec HelperSpec) (*HelperProcess, error)
@@ -252,11 +261,9 @@ type BoundExtension interface {
 }
 ```
 
-`PreLockdownEnv.HostBlockSize` is zero when the resolved backend maps single guest pages. Linux `systrap` with sub-block translation reports 16 KiB; backends without host-block translation report zero.
-
 Seam 1 enforces these mandatory contracts:
 
-- **Process-wide lockdown guard**: Before calling `OpenPreLockdown`, the runner reads `hostlockdown.IsLockedDown()`. When the process is locked down, `gvx.New` returns a typed `ErrLockdownActive` error if an extension needs helper spawning. It also returns that error if a requested grant (a `RecvMsgFDs` descriptor, a `HostDevices` path, or a `DeviceFilters` rule set or nvproxy capability) is absent from the recorded status. Non-spawning extensions whose grants already hold remain allowed. Record this rule in `docs/architecture.md` Section 3.12.
+- **Process-wide lockdown guard**: `gvx.New` reserves exclusive process lockdown ownership before other host setup when an extension implements `HelperSpawnExtension` and reports `NeedsHelperSpawn`. A competing sandbox that calls `applyHostLockdown` gets `ErrLockdownActive` immediately, not a blocking wait on `procLockdownMu`. The owner retains the reservation until its own apply succeeds or `Close` finishes extension and helper teardown; an owner started with `Config.DisableHostLockdown` retains it until `Close`, including when cleanup returns errors after joined resources are inert. `openExtensions` rejects a helper-dependent extension with `ErrLockdownActive` before calling `OpenPreLockdown` when the process is locked down or another owner holds the reservation. It also returns that error if a requested grant (a `RecvMsgFDs` descriptor, a `HostDevices` path, or a `DeviceFilters` rule set or nvproxy capability) is absent from the recorded status. Non-spawning extensions whose grants already hold remain allowed. Raw `hostlockdown.Apply` calls outside `pkg/gvx` bypass this reservation and are outside the supported boundary. Record this rule in `docs/architecture.md` Section 3.12.
 - **No global registry**: Callers pass extensions per sandbox via `Config.Extensions`. Core defines no `init()` extension registry.
 - **Kernel attachment order**: The runner calls `AttachKernel` once per kernel before mounting `/proc`, `/sys`, and `devtmpfs` so procfs (for example `/proc/driver/nvidia/params`) and character device nodes register on time. `KernelEnv` never exposes `*kernel.Kernel`.
 - **Immutable checkpoint policy**: Core computes checkpoint eligibility once from the bound extensions and importer usage. Both `Sandbox.Checkpoint` and `CheckpointStream` (over `-S ctl.sock` without `CheckpointDir`) enforce that cached policy, and `gvx.Restore` rejects unsupported extensions.
@@ -271,7 +278,7 @@ When `Sandbox.Close()` runs with active extensions, it first calls `unpauseForSh
 | :--- | :--- |
 | **Kernel and platform stop cleanly** | Drop importer claims (`ReleaseAll`), then call `Close(true)` on extensions in reverse open order, joining all errors. |
 | **Kernel does not stop within 30 s** | Call `Close(false)` on extensions in reverse open order, close control endpoints, retain platform, memory, and mounts, return an error, and keep `Sandbox` open for a retryable second `Close()`. |
-| **`Platform.Close` returns an error** | Call `Close(false)` on extensions in reverse open order, retain memory and mounts, and return joined errors. |
+| **`Platform.Close` returns an error** | Call `Close(false)` on extensions in reverse open order. Join remaining helpers before releasing lockdown ownership. Retain memory and mounts. Return joined errors. |
 
 Extensions must satisfy four cleanup invariants:
 
@@ -291,7 +298,6 @@ Extensions must satisfy four cleanup invariants:
 | **`hvf` (`darwin/arm64`)** | Stage 2 | Maps one `MAP_SHARED` view in Sentry; `MapInternal` feeds `hvcommon.RegionMap` (`hv_vm_map`). |
 | **`whpx` (`windows/{amd64,arm64}`)** | With Windows GPU producer | Maps one `MapViewOfFile` view in Sentry; `MapInternal` feeds `whpx` `resolvePinnedBlocks` (`WHvMapGpaRange`). |
 | **`winsystrap` (`windows/{amd64,arm64}`)** | With Windows GPU producer | Exports `memmap.WindowsSectionFile` (`ChunkSection`) and connects it in `address_space_windows.go`. |
-| **Linux `systrap` (4K and 16K)** | With Linux producer | Retains a duplicated `FD_CLOEXEC` descriptor and returns it from `DataFD()`. |
 
 Because an untrusted host worker owns the backing memory, `pkg/gvx/shm` enforces five trust invariants on every import:
 
